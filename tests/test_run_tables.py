@@ -4,9 +4,13 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from sqlalchemy import create_engine, inspect, text
+from sqlalchemy import create_engine, inspect, select, text
 
-from app.run_tables import load_study_configuration, initialize_study_run
+from app.run_tables import (
+    _run_tables, _table_names, _unfinished_table,
+    load_study_configuration, initialize_study_run, persist_raw_events,
+    persist_unfinished_raw_events,
+)
 from city_candidates import CANDIDATE_CITIES, CANDIDATE_CITIES_SOURCE
 import server
 
@@ -28,7 +32,7 @@ class RunTableInitializationTests(unittest.TestCase):
         # Close the in-memory database after each isolated schema test.
         self.engine.dispose()
 
-    def test_initialization_creates_raw_and_metadata_tables_with_run_default(self):
+    def test_initialization_creates_three_tables_with_matching_event_schema_and_run_default(self):
         created = initialize_study_run(
             self.engine,
             "test",
@@ -41,6 +45,12 @@ class RunTableInitializationTests(unittest.TestCase):
         inspector = inspect(self.engine)
         self.assertIn("raw_test", inspector.get_table_names())
         self.assertIn("metadata_test", inspector.get_table_names())
+        self.assertEqual(set(inspector.get_table_names()), {"raw_test", "metadata_test", "unfinished_test"})
+        def schema(name):
+            return [{**column, "type": str(column["type"])} for column in inspector.get_columns(name)]
+        self.assertEqual(schema("unfinished_test"), schema("raw_test"))
+        self.assertEqual(_table_names("test"), ("raw_test", "metadata_test"))
+        self.assertEqual(len(_run_tables("test")), 3)
         self.assertEqual(
             {column["name"] for column in inspector.get_columns("raw_test")},
             {
@@ -85,13 +95,16 @@ class RunTableInitializationTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Run ID"):
             initialize_study_run(self.engine, "test;drop_tables", self.configuration, "dialogue_v1")
 
-    def test_explicit_replacement_recreates_both_tables(self):
+    def test_explicit_replacement_recreates_all_three_tables(self):
         initialize_study_run(self.engine, "test", self.configuration, "dialogue_v1", "old-revision")
         with self.engine.begin() as connection:
             connection.execute(text(
                 "INSERT INTO raw_test (event_id, event_type, event_data) "
                 "VALUES ('old-event', 'message_sent', '{\"message\": \"test\"}')"
             ))
+        persist_unfinished_raw_events(self.engine, "test", [{
+            "event_id": "old-unfinished", "event_type": "study_terminated", "event_data": {},
+        }])
 
         # A development reset removes all raw events and stores the new run snapshot.
         changed_configuration = {**self.configuration, "dialogue_count": 12}
@@ -107,11 +120,13 @@ class RunTableInitializationTests(unittest.TestCase):
         self.assertTrue(replaced)
         with self.engine.connect() as connection:
             raw_event_count = connection.execute(text("SELECT COUNT(*) FROM raw_test")).scalar_one()
+            unfinished_event_count = connection.execute(text("SELECT COUNT(*) FROM unfinished_test")).scalar_one()
             saved = connection.execute(text(
                 "SELECT protocol_version, application_revision, configuration "
                 "FROM metadata_test WHERE study_run_id = 'test'"
             )).one()
         self.assertEqual(raw_event_count, 0)
+        self.assertEqual(unfinished_event_count, 0)
         self.assertEqual(saved.protocol_version, "dialogue_v2")
         self.assertEqual(saved.application_revision, "new-revision")
         self.assertEqual(json.loads(saved.configuration), changed_configuration)
@@ -130,7 +145,9 @@ class RunTableInitializationTests(unittest.TestCase):
         self.assertEqual(loaded["candidate_cities_source"], CANDIDATE_CITIES_SOURCE)
         self.assertEqual(loaded["candidate_cities"], expected_cities)
         materials = loaded["participant_materials"]
-        self.assertEqual(set(materials), {"consent", "general_instructions", "debriefing"})
+        self.assertEqual(set(materials), {"consent", "general_instructions", "debriefing", "unfinished_study_ended"})
+        self.assertEqual(materials["unfinished_study_ended"]["text"], Path(materials["unfinished_study_ended"]["source"]).read_text().strip())
+        self.assertEqual(loaded["message_timeouts"], {"message_seconds": 30, "confirmation_seconds": 10, "extension_seconds": 20})
         self.assertIn("By clicking", materials["consent"]["text"])
         self.assertIn("The Deception Game", materials["debriefing"]["text"])
 
@@ -144,7 +161,7 @@ class RunTableInitializationTests(unittest.TestCase):
                 self.assertTrue(instruction["text"])
 
         # Persisting the loaded config stores the same candidate snapshot in metadata.
-        initialize_study_run(self.engine, "test", loaded, "dialogue_v1")
+        initialize_study_run(self.engine, "test", loaded, "dialogue_v4")
         with self.engine.connect() as connection:
             saved_configuration = json.loads(connection.execute(text(
                 "SELECT configuration FROM metadata_test WHERE study_run_id = 'test'"
@@ -181,6 +198,88 @@ class RunTableInitializationTests(unittest.TestCase):
 
         self.assertNotEqual(result.exit_code, 0)
         self.assertIn("requires human verification", result.output)
+
+    def load_configuration(self, value):
+        """Keep real material paths while substituting only the synthetic config JSON."""
+        path = Path("config/study_test.json")
+        original_read = Path.read_text
+        def read(source, *args, **kwargs):
+            return json.dumps(value) if source == path else original_read(source, *args, **kwargs)
+        with patch.object(Path, "read_text", autospec=True, side_effect=read):
+            return load_study_configuration(path)
+
+    def test_timeout_defaults_and_custom_positive_integer_settings_are_snapshotted(self):
+        value = json.loads(Path("config/study_test.json").read_text())
+        value.pop("message_timeouts", None)
+        self.assertEqual(self.load_configuration(value)["message_timeouts"], {
+            "message_seconds": 30, "confirmation_seconds": 10, "extension_seconds": 20,
+        })
+        value["message_timeouts"] = {"message_seconds": 45, "extension_seconds": 25}
+        loaded = self.load_configuration(value)
+        self.assertEqual(loaded["message_timeouts"], {
+            "message_seconds": 45, "confirmation_seconds": 10, "extension_seconds": 25,
+        })
+        initialize_study_run(self.engine, "test", loaded, "dialogue_v4")
+        _, _, metadata = _run_tables("test")
+        with self.engine.connect() as connection:
+            saved = connection.execute(select(metadata)).mappings().one()
+        self.assertEqual(saved["protocol_version"], "dialogue_v4")
+        self.assertEqual(saved["configuration"]["message_timeouts"], loaded["message_timeouts"])
+
+    def test_timeout_configuration_rejects_unknown_shapes_and_non_integer_durations(self):
+        value = json.loads(Path("config/study_test.json").read_text())
+        invalid = [None, [], True, {"unknown_seconds": 30}]
+        invalid.extend({"message_seconds": seconds} for seconds in (True, False, 0, -1, 1.5, 30.0, "30", None, 86401))
+        invalid.extend({key: 0} for key in ("confirmation_seconds", "extension_seconds"))
+        for timeouts in invalid:
+            with self.subTest(timeouts=timeouts), self.assertRaisesRegex(Exception, "message_timeouts"):
+                self.load_configuration({**value, "message_timeouts": timeouts})
+
+    def test_existing_two_table_run_is_refused_without_modifying_data(self):
+        initialize_study_run(self.engine, "test", self.configuration, "dialogue_v3", "original")
+        persist_raw_events(self.engine, "test", [{
+            "event_id": "legacy-event", "event_type": "study_started", "event_data": {},
+        }])
+        _unfinished_table("test").drop(self.engine)
+        _, raw, metadata = _run_tables("test")
+        with self.engine.connect() as connection:
+            before = (list(connection.execute(select(raw)).mappings()),
+                      list(connection.execute(select(metadata)).mappings()))
+        with self.assertRaisesRegex(ValueError, "use a new run ID"):
+            initialize_study_run(self.engine, "test", self.configuration, "dialogue_v3", "later")
+        self.assertNotIn("unfinished_test", inspect(self.engine).get_table_names())
+        with self.engine.connect() as connection:
+            self.assertEqual(list(connection.execute(select(raw)).mappings()), before[0])
+            self.assertEqual(list(connection.execute(select(metadata)).mappings()), before[1])
+
+    def test_unfinished_retries_are_insert_only_but_normal_intervals_still_close(self):
+        initialize_study_run(self.engine, "test", self.configuration, "dialogue_v4")
+        event = {"event_id": "page", "event_type": "page_visit", "event_data": {"page_name": "dialogue"},
+                 "started_at": "2026-12-01T10:00:00+00:00"}
+        closed = {**event, "ended_at": "2026-12-01T10:00:01+00:00", "duration_seconds": 1.0,
+                  "event_data": {"page_name": "forged-rewrite"}}
+        self.assertEqual(persist_unfinished_raw_events(self.engine, "test", [event]), 1)
+        self.assertEqual(persist_unfinished_raw_events(self.engine, "test", [closed]), 0)
+        self.assertEqual(persist_raw_events(self.engine, "test", [event]), 1)
+        self.assertEqual(persist_raw_events(self.engine, "test", [closed]), 0)
+        _, raw, _ = _run_tables("test")
+        with self.engine.connect() as connection:
+            unfinished = connection.execute(select(_unfinished_table("test"))).mappings().one()
+            normal = connection.execute(select(raw)).mappings().one()
+        self.assertIsNone(unfinished["ended_at"])
+        self.assertIsNone(unfinished["duration_seconds"])
+        self.assertEqual(unfinished["event_data"], event["event_data"])
+        self.assertIsNotNone(normal["ended_at"])
+        self.assertEqual(normal["duration_seconds"], 1.0)
+
+    def test_initialization_cli_reports_all_three_tables(self):
+        with server.app.app_context(), patch.dict(server.db.engines, {None: self.engine}), patch.dict(server.app.config, TURNSTILE_ENABLED=True):
+            result = server.app.test_cli_runner().invoke(args=[
+                "init-study-run", "--run-id", "test", "--config", "config/study_test.json",
+                "--protocol-version", "dialogue_v4",
+            ])
+        self.assertEqual(result.exit_code, 0, result.output)
+        self.assertIn("raw_test, metadata_test and unfinished_test", result.output)
 
 
 if __name__ == "__main__":

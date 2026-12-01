@@ -24,6 +24,7 @@ PARTICIPANT_COLUMNS = (
     "debriefing_duration_seconds", "study_ended_duration_seconds", "consent_accepted",
     "room_id", "room_code", "role", "condition", "task_skill", "task_difficulty",
     "task_motivation", "strategy", "additional_feedback",
+    "departure_status", "termination_reason", "departed_participant_id",
 ) + tuple(
     column
     for city_id, _, _ in CANDIDATE_CITIES
@@ -75,14 +76,15 @@ def _ordered_events(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return sorted(events, key=key)
 
 
-def _raw_table(engine: Engine, run_id: str) -> Table:
+def _raw_table(engine: Engine, run_id: str, *, unfinished: bool = False) -> Table:
     """Reflect an initialized raw table after validating its run identifier."""
     if not RUN_ID_PATTERN.fullmatch(run_id):
         raise click.ClickException("Run ID must start with a lowercase letter and contain only lowercase letters, digits, or underscores (max 32 characters).")
+    table_name = f"{'unfinished' if unfinished else 'raw'}_{run_id}"
     try:
-        return Table(f"raw_{run_id}", MetaData(), autoload_with=engine)
+        return Table(table_name, MetaData(), autoload_with=engine)
     except Exception as error:
-        raise click.ClickException(f"Raw event table raw_{run_id} is not initialized.") from error
+        raise click.ClickException(f"Raw event table {table_name} is not initialized.") from error
 
 
 def _metadata_table(engine: Engine, run_id: str) -> Table:
@@ -132,8 +134,10 @@ def _write_table_exports(output: Path, table_name: str, columns: list[str], rows
     os.chmod(json_path, 0o600)
 
 
-def export_run_tables(output: Path, run_id: str, engine: Engine | None = None) -> dict[str, int]:
-    """Export only raw_<run_id> and metadata_<run_id> as private table files."""
+def export_run_tables(
+    output: Path, run_id: str, engine: Engine | None = None, *, unfinished: bool = False,
+) -> dict[str, int]:
+    """Export exactly one event store and its shared metadata as private table files."""
     output = output.expanduser().resolve()
     static_root = Path(current_app.static_folder).resolve()
     if output == static_root or static_root in output.parents:
@@ -142,7 +146,7 @@ def export_run_tables(output: Path, run_id: str, engine: Engine | None = None) -
     os.chmod(output, 0o700)
 
     selected_engine = engine or current_app.extensions["sqlalchemy"].engine
-    raw_table = _raw_table(selected_engine, run_id)
+    raw_table = _raw_table(selected_engine, run_id, unfinished=unfinished)
     metadata_table = _metadata_table(selected_engine, run_id)
     raw_columns, raw_rows = _read_table_rows(selected_engine, raw_table)
     metadata_columns, metadata_rows = _read_table_rows(selected_engine, metadata_table)
@@ -151,9 +155,9 @@ def export_run_tables(output: Path, run_id: str, engine: Engine | None = None) -
     return {"raw_events": len(raw_rows), "metadata_records": len(metadata_rows)}
 
 
-def _read_events(engine: Engine, run_id: str) -> list[dict[str, Any]]:
+def _read_events(engine: Engine, run_id: str, *, unfinished: bool = False) -> list[dict[str, Any]]:
     """Load only the selected run's raw events into JSON-compatible mappings."""
-    table = _raw_table(engine, run_id)
+    table = _raw_table(engine, run_id, unfinished=unfinished)
     with engine.connect() as connection:
         rows = connection.execute(select(table)).mappings().all()
     return _ordered_events([dict(row) for row in rows])
@@ -263,6 +267,10 @@ def _participant_records(events: list[dict[str, Any]], run_id: str) -> list[dict
             event for event in participant_events if event["event_type"] == "feedback_submitted"
         ), None)
         feedback_data = feedback["event_data"] if feedback else {}
+        termination = next((
+            event for event in participant_events if event["event_type"] == "study_terminated"
+        ), None)
+        termination_data = termination["event_data"] if termination else {}
         row = {
             "participant_id": participant_id,
             "prolific_id": verification["event_data"].get("prolific_id") if verification else None,
@@ -280,6 +288,9 @@ def _participant_records(events: list[dict[str, Any]], run_id: str) -> list[dict
             "task_motivation": feedback_data.get("task_motivation"),
             "strategy": feedback_data.get("strategy"),
             "additional_feedback": feedback_data.get("additional_feedback"),
+            "departure_status": termination_data.get("departure_status"),
+            "termination_reason": termination_data.get("reason"),
+            "departed_participant_id": termination_data.get("departed_participant_id"),
         }
         for city_id, _, _ in CANDIDATE_CITIES:
             answer = answers.get(city_id, {})
@@ -296,7 +307,7 @@ def _participant_records(events: list[dict[str, Any]], run_id: str) -> list[dict
 
 
 def _room_records(events: list[dict[str, Any]], run_id: str) -> list[dict[str, Any]]:
-    """Reconstruct one room JSON record and one row per completed dialogue from raw events."""
+    """Reconstruct rooms and their started dialogues, including incomplete ones."""
     pairings = [event for event in events if event["event_type"] == "room_paired"]
     room_records = []
     for pairing in pairings:
@@ -354,6 +365,13 @@ def _room_records(events: list[dict[str, Any]], run_id: str) -> list[dict[str, A
                 if event["event_type"] == "dialogue_continued" and event["dialogue_number"] == dialogue_number
             ), None)
             judgement_data = judgement.get("event_data", {})
+            # Keep explicit per-participant outcomes only on the dialogue where termination occurred.
+            terminations = [
+                {"participant_id": event["participant_id"],
+                 "occurred_at": _timestamp(event.get("occurred_at")), **event["event_data"]}
+                for event in room_events
+                if event["event_type"] == "study_terminated" and event.get("dialogue_number") == dialogue_number
+            ]
             dialogues.append({
                 "dialogue_number": dialogue_number,
                 "claim": started["event_data"]["claim"],
@@ -370,6 +388,7 @@ def _room_records(events: list[dict[str, Any]], run_id: str) -> list[dict[str, A
                 "judgement_submitted_at": _timestamp(judgement.get("occurred_at")),
                 "judgement_ended_at": _timestamp(continued.get("occurred_at")) if continued else _timestamp(judgement.get("ended_at")),
                 "turns": turn_rows,
+                "terminations": terminations,
             })
 
         room_messages = []
@@ -490,8 +509,10 @@ def _write_csv(path: Path, columns: tuple[str, ...], rows: list[dict[str, Any]])
     os.chmod(path, 0o600)
 
 
-def export_raw_study(output: Path, run_id: str, engine: Engine | None = None) -> dict[str, int]:
-    """Derive private participant and room files from only raw_<run_id>."""
+def export_raw_study(
+    output: Path, run_id: str, engine: Engine | None = None, *, unfinished: bool = False,
+) -> dict[str, int]:
+    """Derive private files from one selected store, never mixing finished/unfinished events."""
     output = output.expanduser().resolve()
     static_root = Path(current_app.static_folder).resolve()
     if output == static_root or static_root in output.parents:
@@ -499,19 +520,20 @@ def export_raw_study(output: Path, run_id: str, engine: Engine | None = None) ->
     output.mkdir(parents=True, exist_ok=True, mode=0o700)
     os.chmod(output, 0o700)
     selected_engine = engine or current_app.extensions["sqlalchemy"].engine
-    events = _read_events(selected_engine, run_id)
+    events = _read_events(selected_engine, run_id, unfinished=unfinished)
     participant_data = _participant_records(events, run_id)
     room_data = _room_records(events, run_id)
     export_stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
     exported_at = datetime.now(timezone.utc).isoformat(timespec="milliseconds")
+    prefix = "unfinished_" if unfinished else ""
 
-    _write_csv(output / f"participants_{run_id}_{export_stamp}.csv", PARTICIPANT_COLUMNS, participant_data)
+    _write_csv(output / f"{prefix}participants_{run_id}_{export_stamp}.csv", PARTICIPANT_COLUMNS, participant_data)
     room_rows = [
         _room_csv_row(room, dialogue)
         for room in room_data
         for dialogue in sorted(room["dialogues"], key=lambda item: item["dialogue_number"])
     ]
-    _write_csv(output / f"rooms_{run_id}_{export_stamp}.csv", ROOM_COLUMNS, room_rows)
+    _write_csv(output / f"{prefix}rooms_{run_id}_{export_stamp}.csv", ROOM_COLUMNS, room_rows)
 
     participants_json = {"study_run_id": run_id, "exported_at": exported_at, "participants": participant_data}
     rooms_json = {"study_run_id": run_id, "exported_at": exported_at, "rooms": room_data}
@@ -521,11 +543,11 @@ def export_raw_study(output: Path, run_id: str, engine: Engine | None = None) ->
         path.write_text(json.dumps(value, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         os.chmod(path, 0o600)
 
-    write_json(output / f"participants_{run_id}_{export_stamp}.json", participants_json)
-    write_json(output / f"rooms_{run_id}_{export_stamp}.json", rooms_json)
-    write_json(output / f"complete_{run_id}_{export_stamp}.json", complete_json)
+    write_json(output / f"{prefix}participants_{run_id}_{export_stamp}.json", participants_json)
+    write_json(output / f"{prefix}rooms_{run_id}_{export_stamp}.json", rooms_json)
+    write_json(output / f"{prefix}complete_{run_id}_{export_stamp}.json", complete_json)
     for room in room_data:
-        write_json(output / f"room_{room['room_id']}_{run_id}_{export_stamp}.json", {
+        write_json(output / f"{prefix}room_{room['room_id']}_{run_id}_{export_stamp}.json", {
             "study_run_id": run_id, "exported_at": exported_at, "room": room,
         })
 
@@ -541,23 +563,25 @@ def register_raw_export_command(app: Flask) -> None:
     @app.cli.command("export-study")
     @click.option("--output", type=click.Path(path_type=Path), required=True)
     @click.option("--run-id", default=None, help="Defaults to STUDY_RUN_ID.")
-    def export_raw_study_command(output: Path, run_id: str | None) -> None:
+    @click.option("--unfinished", is_flag=True, help="Read only unfinished events; use distinct unfinished_ file prefixes.")
+    def export_raw_study_command(output: Path, run_id: str | None, unfinished: bool) -> None:
         selected_run_id = run_id or current_app.config["STUDY_RUN_ID"]
-        counts = export_raw_study(output, selected_run_id)
+        counts = export_raw_study(output, selected_run_id, unfinished=unfinished)
         click.echo(
-            f"Exported run_id={selected_run_id} from raw events: {counts['participants']} participants, "
+            f"Exported run_id={selected_run_id} from {'unfinished' if unfinished else 'raw'} events: {counts['participants']} participants, "
             f"{counts['rooms']} rooms, {counts['dialogues']} dialogues to {output.resolve()}"
         )
 
     @app.cli.command("export-study-tables")
     @click.option("--output", type=click.Path(path_type=Path), required=True)
     @click.option("--run-id", default=None, help="Defaults to STUDY_RUN_ID.")
-    def export_study_tables_command(output: Path, run_id: str | None) -> None:
+    @click.option("--unfinished", is_flag=True, help="Export unfinished_<run_id> plus metadata, never raw_<run_id>.")
+    def export_study_tables_command(output: Path, run_id: str | None, unfinished: bool) -> None:
         """Write the selected raw and metadata database tables as CSV and JSON."""
         selected_run_id = run_id or current_app.config["STUDY_RUN_ID"]
-        counts = export_run_tables(output, selected_run_id)
+        counts = export_run_tables(output, selected_run_id, unfinished=unfinished)
         click.echo(
-            f"Exported raw_{selected_run_id}: {counts['raw_events']} event rows; "
+            f"Exported {'unfinished' if unfinished else 'raw'}_{selected_run_id}: {counts['raw_events']} event rows; "
             f"metadata_{selected_run_id}: {counts['metadata_records']} metadata records "
             f"as CSV/JSON to {output.resolve()}"
         )

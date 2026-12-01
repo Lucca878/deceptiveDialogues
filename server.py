@@ -6,7 +6,8 @@ import json
 from os import environ
 from secrets import choice
 from secrets import token_hex
-from threading import Lock
+from threading import Event, Lock, Thread
+import time
 from time import monotonic
 from urllib.error import URLError
 from urllib.parse import urlencode
@@ -19,7 +20,7 @@ from markupsafe import Markup
 from sqlalchemy.exc import SQLAlchemyError
 
 from app.database import db
-from app.run_tables import load_study_configuration, persist_raw_events, register_run_table_commands
+from app.run_tables import load_study_configuration, persist_raw_events, persist_unfinished_raw_events, register_run_table_commands
 from app.raw_exports import register_raw_export_command
 from city_candidates import CANDIDATE_CITIES
 
@@ -36,6 +37,7 @@ app.config.update(
     STUDY_RUN_ID=environ.get("STUDY_RUN_ID", "test").strip().lower() or "test",
     SQLALCHEMY_DATABASE_URI=environ.get("STUDY_DATABASE_URL", "sqlite:///:memory:"),
     SQLALCHEMY_TRACK_MODIFICATIONS=False,
+    TIMEOUT_SWEEPER_ENABLED=True,
 )
 # Load one validated configuration for both runtime behavior and the metadata initializer.
 STUDY_CONFIG_PATH = Path(environ.get(
@@ -53,6 +55,8 @@ app.config["SECRET_KEY"] = app.config["FLASK_SECRET_KEY"] or (
 )
 rooms = {}
 rooms_lock = Lock()
+_timeout_sweeper_started = False
+_timeout_sweeper_wait = Event()
 # Private eligible answers and room associations share rooms_lock. Never serialize
 # these records into a browser session, template, or API response.
 screening_submissions = {}
@@ -396,6 +400,14 @@ def record_study_page_visit(response):
         return response
     participant_id = _ensure_participant_id()
     _record_page_visit(participant_id, page_name, _utc_timestamp())
+    with rooms_lock:
+        room, pid = _bound_room(session.get("room_code", ""))
+        if room is not None and room.get("termination"):
+            if not _persist_unfinished_room(room):
+                return app.make_response(_timeout_retry_response())
+            if request.endpoint == "debriefing" and response.status_code == 200 and room["termination"]["statuses"][pid] == "partner_left":
+                # Only a successfully rendered debriefing unlocks the unfinished partner's handoff.
+                study_sessions[participant_id]["unfinished_debriefing_seen"] = True
     return response
 
 
@@ -582,6 +594,305 @@ def _chat_ready(room):
         and all(pid in room["ready"] for pid in room["participants"])
     )
 
+
+def _timeout_now():
+    """Keep message deadlines independent of the existing transition/typing clock."""
+    return time.monotonic()
+
+
+def _timeout_utc():
+    """Timeout bookkeeping must not consume timestamps reserved for protocol actions."""
+    return datetime.now(timezone.utc).isoformat(timespec="milliseconds")
+
+
+def _actionable_message_owner(room):
+    """Called under rooms_lock; rating, category and judgement time are not writing time."""
+    claim = room.get("current_claim")
+    if (
+        room.get("termination") or not _chat_ready(room) or not claim
+        or claim.get("question_turns_ended")
+    ):
+        return None
+    role = room.get("next_speaker")
+    if role == "interviewer" and (
+        claim.get("interviewer_question_count", 0) >= 10
+        or claim.get("pending_question_type_message_id") is not None
+        or claim.get("pending_question_heat_event_id") is not None
+    ):
+        return None
+    return next((pid for pid, assigned in room["participants"].items() if assigned == role), None)
+
+
+def _timeout_event(room, code, timer, event_type, event_data, occurred_at):
+    """Called under rooms_lock; all timeout event coordinates come from the saved turn."""
+    return _new_raw_event(
+        event_type, event_data,
+        participant_id=room["participant_ids"][timer["owner"]],
+        room_id=room["archive_id"], room_code=code,
+        dialogue_number=timer["dialogue_number"], turn_number=timer["turn_number"],
+        occurred_at=occurred_at,
+    )
+
+
+def _close_timeout_page_visit(state, ended_at):
+    """Called under rooms_lock; finish mutable page intervals before append-only archival."""
+    visit = state.get("open_page_visit")
+    if visit and visit.get("exited_at") is None:
+        duration = max(0.0, (datetime.fromisoformat(ended_at) - datetime.fromisoformat(visit["entered_at"])).total_seconds())
+        visit.update(exited_at=ended_at, duration_seconds=duration)
+        event = _find_buffered_event(state.get("raw_events", []), visit.get("event_id"))
+        if event is not None:
+            event.update(ended_at=ended_at, duration_seconds=duration)
+        state["open_page_visit"] = None
+
+
+def _persist_unfinished_room(room):
+    """Called under rooms_lock; retain stable buffered IDs and retry failed transactions."""
+    events = list(room.get("raw_events", []))
+    open_event_ids = set()
+    for participant_id in room["participant_ids"].values():
+        state = study_sessions.get(participant_id, {})
+        events.extend(state.get("raw_events", []))
+        visit = state.get("open_page_visit")
+        if visit:
+            # A later safe point closes this interval; never insert a row we would need to update.
+            open_event_ids.add(visit.get("event_id"))
+    saved = room.setdefault("unfinished_saved_event_ids", set())
+    pending = [event for event in events if event["event_id"] not in saved | open_event_ids]
+    if not pending:
+        return True
+    try:
+        # Keep the transaction under rooms_lock so termination and both participants' events commit atomically.
+        persist_unfinished_raw_events(db.engine, app.config["STUDY_RUN_ID"], pending)
+    except Exception:
+        # Database/serialization failures are retryable; never log participant IDs, text or exception payloads.
+        return False
+    saved.update(event["event_id"] for event in pending)
+    return True
+
+
+def _terminate_unfinished_room(room, code, timer, reason):
+    """Called under rooms_lock; freeze both participants' departure outcomes exactly once."""
+    if room.get("termination"):
+        return
+    occurred_at = _timeout_utc()
+    departed_id = room["participant_ids"][timer["owner"]]
+    statuses = {pid: "left" if pid == timer["owner"] else "partner_left" for pid in room["participants"]}
+    room["termination"] = {"statuses": statuses, "reason": reason, "occurred_at": occurred_at}
+    room["typing"].clear()
+    for pid, status in statuses.items():
+        state = study_sessions.get(room["participant_ids"][pid], {})
+        _close_timeout_page_visit(state, occurred_at)
+        room.setdefault("raw_events", []).append(_new_raw_event(
+            "study_terminated",
+            {"departure_status": status, "reason": reason, "departed_participant_id": departed_id,
+             "role": room["participants"][pid]},
+            participant_id=room["participant_ids"][pid], room_id=room["archive_id"], room_code=code,
+            dialogue_number=timer["dialogue_number"], turn_number=timer["turn_number"],
+            occurred_at=occurred_at,
+        ))
+
+
+def _sync_message_timeout(room, code, now=None):
+    """Called under rooms_lock after protocol mutations; polling never resets a turn."""
+    if room.get("termination"):
+        return
+    owner = _actionable_message_owner(room)
+    if owner is None:
+        room["message_timeout"] = None
+        return
+    claim = room["current_claim"]
+    role = room["participants"][owner]
+    turn_number = claim["interviewer_question_count"] + (role == "interviewer")
+    timer = room.get("message_timeout")
+    if timer and (timer["owner"], timer["dialogue_number"], timer["turn_number"]) == (owner, claim["dialogue_id"], turn_number):
+        return
+    now = _timeout_now() if now is None else now
+    settings = STUDY_CONFIGURATION.get("message_timeouts", {})
+    room["message_timeout"] = {
+        "turn_id": token_hex(16), "owner": owner, "dialogue_number": claim["dialogue_id"],
+        "turn_number": turn_number, "phase": "writing",
+        "deadline": now + settings.get("message_seconds", 30),
+    }
+    _start_timeout_sweeper()
+
+
+def _advance_message_timeout(room, code, now=None):
+    """Called under rooms_lock; advance from the original deadline, not the next poll."""
+    if room.get("termination"):
+        return
+    now = _timeout_now() if now is None else now
+    _sync_message_timeout(room, code, now)
+    timer = room.get("message_timeout")
+    if not timer or now < timer["deadline"]:
+        return
+    if timer["phase"] == "writing":
+        timer["phase"] = "confirmation"
+        timer["deadline"] += STUDY_CONFIGURATION.get("message_timeouts", {}).get("confirmation_seconds", 10)
+        room.setdefault("raw_events", []).append(_timeout_event(
+            room, code, timer, "message_timeout_prompted",
+            {"role": room["participants"][timer["owner"]], "turn_id": timer["turn_id"]}, _timeout_utc(),
+        ))
+    if now >= timer["deadline"]:
+        reason = "extension_timeout" if timer["phase"] == "extension" else "confirmation_timeout"
+        _terminate_unfinished_room(room, code, timer, reason)
+
+
+def _termination_for_client(room, room_participant_id):
+    """Called under rooms_lock; never disclose the partner's identity or timeout state."""
+    return {
+        "study_terminated": True, "termination_url": url_for("study_ended"),
+        "departure_status": room["termination"]["statuses"][room_participant_id],
+    }
+
+
+def _timeout_retry_response():
+    return jsonify(error="This action could not be saved. Please try again."), 503
+
+
+def _room_timeout_response(room, code, room_participant_id):
+    """Called under rooms_lock only AFTER membership validation, before accepting actions."""
+    _advance_message_timeout(room, code.upper())
+    if room.get("termination"):
+        if not _persist_unfinished_room(room):
+            return _timeout_retry_response()
+        status = 200 if request.endpoint in ("get_room_messages", "confirm_message_presence") else 409
+        return jsonify(_termination_for_client(room, room_participant_id)), status
+    if request.endpoint in ("send_room_message", "set_typing"):
+        timer = room.get("message_timeout")
+        if timer and timer["phase"] == "confirmation" and timer["owner"] == room_participant_id:
+            return jsonify(error="Please respond to the presence confirmation before continuing."), 409
+    return None
+
+
+def _message_timeout_for_client(room, room_participant_id):
+    """Called under rooms_lock; the nonowner always receives null."""
+    timer = room.get("message_timeout")
+    if not timer or timer["owner"] != room_participant_id:
+        return None
+    return {"turn_id": timer["turn_id"], "phase": timer["phase"],
+            "seconds_remaining": max(0.0, timer["deadline"] - _timeout_now())}
+
+
+def _sweep_message_timeouts():
+    """Run one deterministic scan, including its own context for daemon and test callers."""
+    with app.app_context():
+        with rooms_lock:
+            now = _timeout_now()
+            for code, room in rooms.items():
+                if room.get("message_timeout") or room.get("termination"):
+                    _advance_message_timeout(room, code, now)
+                    if room.get("termination"):
+                        _persist_unfinished_room(room)
+
+
+def _run_timeout_sweeper():
+    while not _timeout_sweeper_wait.wait(1.0):
+        try:
+            _sweep_message_timeouts()
+        except Exception:
+            # Keep future retries alive without logging potentially sensitive exception details.
+            continue
+
+
+def _start_timeout_sweeper():
+    """Called under rooms_lock, lazily after fork and once per serving process."""
+    global _timeout_sweeper_started
+    if app.config["TIMEOUT_SWEEPER_ENABLED"] and not _timeout_sweeper_started:
+        _timeout_sweeper_started = True
+        Thread(target=_run_timeout_sweeper, name="message-timeouts", daemon=True).start()
+
+
+@app.before_request
+def guard_unfinished_study():
+    """Preserve terminal binding on navigation; room actions recheck inside their mutation lock."""
+    if request.endpoint in (None, "static", "verify_human"):
+        return None
+    with rooms_lock:
+        code = session.get("room_code", "")
+        # A foreign code/claimed ID must never advance even the requester's own timer.
+        if request.path.startswith("/api/rooms/"):
+            code = (request.view_args or {}).get("code", "")
+            if request.method == "GET":
+                claimed_pid = request.args.get("room_participant_id")
+                if claimed_pid is None and request.endpoint != "room_status":
+                    return None
+            else:
+                claimed_pid = _get_room_participant_id(request.get_json(silent=True))
+                if claimed_pid is None:
+                    return None
+            room, pid = _bound_room(code, claimed_pid)
+            if room is not None:
+                return _room_timeout_response(room, code, pid)
+            return None
+        claimed_pid = None
+        if request.endpoint == "role_instructions":
+            claimed_pid = request.values.get("room_participant_id")
+            data = request.get_json(silent=True)
+            if isinstance(data, dict) and "room_participant_id" in data:
+                claimed_pid = data["room_participant_id"]
+        room, pid = _bound_room(code, claimed_pid)
+        if room is None:
+            return None
+        if request.endpoint == "match_room":
+            data = request.get_json(silent=True)
+            if _get_room_participant_id(data) != pid:
+                return None
+        _advance_message_timeout(room, code)
+        if not room.get("termination"):
+            return None
+        if not _persist_unfinished_room(room):
+            return _timeout_retry_response()
+        if request.path.startswith("/api/"):
+            return jsonify(_termination_for_client(room, pid)), 409
+        if request.endpoint not in ("study_ended", "debriefing", "complete_study"):
+            return redirect(url_for("study_ended"))
+    return None
+
+
+def _unfinished_page_response(room, code, pid):
+    """Called under rooms_lock after binding; return None for the unchanged finished flow."""
+    _advance_message_timeout(room, code)
+    if not room.get("termination"):
+        return None
+    if not _persist_unfinished_room(room):
+        return _timeout_retry_response()
+    status = room["termination"]["statuses"][pid]
+    if request.endpoint == "study_ended":
+        response = app.make_response(render_template(
+            "unfinished_study_ended.html", departure_status=status,
+            next_url=url_for("debriefing") if status == "partner_left" else None,
+        ))
+    elif request.endpoint == "debriefing" and status == "partner_left":
+        response = app.make_response(render_template(
+            "debriefing.html", unfinished_partner=True, completion_url=url_for("complete_study"),
+        ))
+    elif request.endpoint == "complete_study" and status == "partner_left":
+        state = study_sessions.get(room["participant_ids"][pid], {})
+        if not state.get("unfinished_debriefing_seen"):
+            return redirect(url_for("debriefing"))
+        completed_at = state.get("unfinished_completed_at") or _timeout_utc()
+        state["unfinished_completed_at"] = completed_at
+        _close_timeout_page_visit(state, completed_at)
+        if not state.get("study_completed_event_id"):
+            started_at = state.get("study_started_at")
+            duration = max(0.0, (datetime.fromisoformat(completed_at) - datetime.fromisoformat(started_at)).total_seconds()) if started_at else None
+            event = _new_raw_event(
+                "study_completed", {"handoff_initiated": True},
+                participant_id=room["participant_ids"][pid], room_id=room["archive_id"], room_code=code,
+                occurred_at=completed_at, started_at=started_at, ended_at=completed_at, duration_seconds=duration,
+            )
+            state.setdefault("raw_events", []).append(event)
+            state["study_completed_event_id"] = event["event_id"]
+        if not _persist_unfinished_room(room):
+            return _timeout_retry_response()
+        return redirect(app.config["PROLIFIC_COMPLETION_URL"])
+    else:
+        return redirect(url_for("study_ended"))
+    response.headers["Cache-Control"] = "no-store"
+    return response
+
+
 def _dialogue_complete(room):
     """Called under rooms_lock; report completion without exposing the claim order."""
     if room["current_claim"] is not None:
@@ -645,6 +956,9 @@ def dialogue():
         room, room_participant_id = _bound_room(session.get("room_code", ""))
         if room is None or room["participants"][room_participant_id] is None:
             return redirect(url_for("room"))
+        terminal = _unfinished_page_response(room, session["room_code"], room_participant_id)
+        if terminal is not None:
+            return terminal
         if not _chat_ready(room):
             return redirect(url_for("role_instructions"))
         _advance_transition(room, monotonic())
@@ -738,6 +1052,8 @@ def dialogue():
             room["typing"].clear()
             # The current claim now reflects the interviewee's latest response.
         _acknowledge_transition(room, room_participant_id)
+        # Start writing immediately with the claim, even when the owner never polls.
+        _sync_message_timeout(room, session["room_code"])
         # Pass this participant's server-derived role into the template so interviewer-only judgement controls are never sent to the interviewee.
         return render_template("dialogue.html", role=room["participants"][room_participant_id])
 
@@ -751,6 +1067,9 @@ def debriefing():
         room, room_participant_id = _bound_room(session.get("room_code", ""))
         if room is None or room["participants"][room_participant_id] is None:
             return redirect(url_for("room"))
+        terminal = _unfinished_page_response(room, session["room_code"], room_participant_id)
+        if terminal is not None:
+            return terminal
         if not _chat_ready(room):
             return redirect(url_for("role_instructions"))
         if not _dialogue_complete(room):
@@ -772,6 +1091,9 @@ def feedback():
         room, room_participant_id = _bound_room(session.get("room_code", ""))
         if room is None or room["participants"][room_participant_id] is None:
             return redirect(url_for("room"))
+        terminal = _unfinished_page_response(room, session["room_code"], room_participant_id)
+        if terminal is not None:
+            return terminal
         if not _chat_ready(room):
             return redirect(url_for("role_instructions"))
         if not _dialogue_complete(room):
@@ -793,6 +1115,9 @@ def study_ended():
         room, room_participant_id = _bound_room(session.get("room_code", ""))
         if room is None or room["participants"][room_participant_id] is None:
             return redirect(url_for("room"))
+        terminal = _unfinished_page_response(room, session["room_code"], room_participant_id)
+        if terminal is not None:
+            return terminal
         if not _chat_ready(room):
             return redirect(url_for("role_instructions"))
         if not _dialogue_complete(room):
@@ -818,6 +1143,9 @@ def complete_study():
         room, room_participant_id = _bound_room(session.get("room_code", ""))
         if room is None or room["participants"][room_participant_id] is None:
             return redirect(url_for("room"))
+        terminal = _unfinished_page_response(room, session["room_code"], room_participant_id)
+        if terminal is not None:
+            return terminal
         if not _chat_ready(room):
             return redirect(url_for("role_instructions"))
         if not _dialogue_complete(room):
@@ -922,6 +1250,9 @@ def submit_feedback():
         room, room_participant_id = _bound_room(room_code, room_participant_id)
         if room is None or room["participants"][room_participant_id] is None:
             return redirect(url_for("room"))
+        terminal = _unfinished_page_response(room, room_code, room_participant_id)
+        if terminal is not None:
+            return terminal
         if not _chat_ready(room):
             return redirect(url_for("role_instructions"))
         if not _dialogue_complete(room):
@@ -1005,6 +1336,12 @@ def submit_feedback():
 @screening_required
 @instructions_required
 def room():
+    with rooms_lock:
+        bound_room, pid = _bound_room(session.get("room_code", ""))
+        if bound_room is not None:
+            terminal = _unfinished_page_response(bound_room, session["room_code"], pid)
+            if terminal is not None:
+                return terminal
     return render_template("room.html")
 
 
@@ -1228,6 +1565,9 @@ def role_instructions():
             return "This participant is not in the room.", 403
         if room is None or room["participants"][room_participant_id] is None:
             return redirect(url_for("room"))
+        terminal = _unfinished_page_response(room, session["room_code"], room_participant_id)
+        if terminal is not None:
+            return terminal
         if request.method == "POST":
             # Record readiness only on the first accepted click; repeated POSTs remain idempotent.
             if room_participant_id not in room["ready"]:
@@ -1241,6 +1581,7 @@ def role_instructions():
                     room_code=session["room_code"],
                     occurred_at=ready_at,
                 ))
+            _sync_message_timeout(room, session["room_code"])
             return redirect(url_for("role_instructions"))
         if _chat_ready(room):
             # Start the room timeline when both participants are ready to enter the shared chat.
@@ -1294,6 +1635,9 @@ def match_room(): # Handles the API request to match a participant to a room
                 bound_room, _ = _bound_room(code, room_participant_id)
                 if bound_room is None:
                     return jsonify(error="This room participant ID is already in use."), 403
+                timeout_response = _room_timeout_response(room, code, room_participant_id)
+                if timeout_response is not None:
+                    return timeout_response
                 role = room["participants"][room_participant_id]
                 if role is None:
                     return jsonify(code=code, status="waiting")
@@ -1382,6 +1726,9 @@ def room_status(code):
         room, room_participant_id = _bound_room(code, claimed_room_participant_id)
         if room is None:
             return jsonify(error="This session is not a participant in the room."), 403
+        timeout_response = _room_timeout_response(room, code, room_participant_id)
+        if timeout_response is not None:
+            return timeout_response
 
         participants = room["participants"]
         if room_participant_id not in participants:
@@ -1414,6 +1761,13 @@ def send_room_message(code): # Handles sending a message to a specific room by a
         room, room_participant_id = _bound_room(code, room_participant_id)
         if room is None or not _chat_ready(room):
             return jsonify(error="Both participants must be ready in your assigned room."), 403
+        timeout_response = _room_timeout_response(room, code, room_participant_id)
+        if timeout_response is not None:
+            return timeout_response
+        if "turn_id" in data:
+            timer = room.get("message_timeout")
+            if not isinstance(data["turn_id"], str) or not timer or timer["owner"] != room_participant_id or data["turn_id"] != timer["turn_id"]:
+                return jsonify(error="This action is no longer available for that turn."), 409
         # Ensure that the opening claim has been made before allowing messages to be sent
         if room["current_claim"] is None:
             return jsonify(error="The opening claim must be available before messages can be sent."), 403
@@ -1528,8 +1882,55 @@ def send_room_message(code): # Handles sending a message to a specific room by a
         else:
             # The next participant may act while interviewer category recording proceeds independently.
             room["next_speaker"] = "interviewer" if role == "interviewee" else "interviewee"
+            # A new actionable turn starts now; category/rating gates leave the timer paused.
+            _sync_message_timeout(room, code.upper())
 
     return jsonify(message=_message_for_client(message)), 201 # Return the newly created message without its private timestamp
+
+
+@app.post("/api/rooms/<code>/presence")
+@consent_required
+@screening_required
+@instructions_required
+def confirm_message_presence(code):
+    data = request.get_json(silent=True)
+    pid = _get_room_participant_id(data)
+    if pid is None or not isinstance(data.get("turn_id"), str) or not data["turn_id"] or len(data["turn_id"]) > 64 or type(data.get("present")) is not bool:
+        return jsonify(error="A valid presence confirmation is required."), 400
+    with rooms_lock:
+        room, pid = _bound_room(code, pid)
+        if room is None or not _chat_ready(room):
+            return jsonify(error="This action is not available."), 403
+        timeout_response = _room_timeout_response(room, code, pid)
+        if timeout_response is not None:
+            return timeout_response
+        timer = room.get("message_timeout")
+        if not timer or timer["owner"] != pid or timer["turn_id"] != data["turn_id"]:
+            return jsonify(error="This action is no longer available for that turn."), 409
+        if timer.get("present") is True:
+            # The first Yes fixes the deadline; a later No cannot reverse the accepted answer.
+            if data["present"] is True:
+                return jsonify(ok=True)
+            return jsonify(error="That confirmation has already been recorded."), 409
+        if timer["phase"] != "confirmation":
+            return jsonify(error="This action is not available yet."), 409
+        accepted_at = _timeout_now()
+        # Recheck at acceptance, so a response cannot cross the deadline during request validation.
+        _advance_message_timeout(room, code.upper(), accepted_at)
+        if room.get("termination"):
+            return _room_timeout_response(room, code, pid)
+        timer["present"] = data["present"]
+        room.setdefault("raw_events", []).append(_timeout_event(
+            room, code.upper(), timer, "message_presence_confirmed",
+            {"role": room["participants"][pid], "turn_id": timer["turn_id"], "present": data["present"]},
+            _timeout_utc(),
+        ))
+        if data["present"]:
+            timer["phase"] = "extension"
+            timer["deadline"] = accepted_at + STUDY_CONFIGURATION.get("message_timeouts", {}).get("extension_seconds", 20)
+            return jsonify(ok=True)
+        _terminate_unfinished_room(room, code.upper(), timer, "declined")
+        return _room_timeout_response(room, code, pid)
 
 
 @app.post("/api/rooms/<code>/question-type")
@@ -1552,6 +1953,9 @@ def set_question_type(code):
         room, room_participant_id = _bound_room(code, room_participant_id)
         if room is None or not _chat_ready(room):
             return jsonify(error="Both participants must be ready in your assigned room."), 403
+        timeout_response = _room_timeout_response(room, code, room_participant_id)
+        if timeout_response is not None:
+            return timeout_response
         if room["current_claim"] is None:
             return jsonify(error="There is no active question to categorize."), 403
         if room["participants"].get(room_participant_id) != "interviewer":
@@ -1587,6 +1991,7 @@ def set_question_type(code):
         })
         # Clear only the category gate; preserve whichever participant currently owns the conversation turn.
         del room["current_claim"]["pending_question_type_message_id"]
+        _sync_message_timeout(room, code.upper())
 
     return jsonify(ok=True), 200
 
@@ -1616,6 +2021,9 @@ def set_question_heat(code):
         room, room_participant_id = _bound_room(code, room_participant_id)
         if room is None or not _chat_ready(room):
             return jsonify(error="Both participants must be ready in your assigned room."), 403
+        timeout_response = _room_timeout_response(room, code, room_participant_id)
+        if timeout_response is not None:
+            return timeout_response
         if room["participants"].get(room_participant_id) != "interviewee":
             return jsonify(error="Only the interviewee can rate a question."), 403
         participant_id = room["participant_ids"][room_participant_id]
@@ -1664,6 +2072,7 @@ def set_question_heat(code):
         })
         # Clearing the server-side target makes retries unable to create duplicate rating events.
         del room["current_claim"]["pending_question_heat_event_id"]
+        _sync_message_timeout(room, code.upper())
 
     return jsonify(ok=True), 201
 
@@ -1717,6 +2126,9 @@ def report_inappropriate(code):
         room, room_participant_id = _bound_room(code, room_participant_id)
         if room is None or not _chat_ready(room):
             return jsonify(error="This action is not available."), 403
+        timeout_response = _room_timeout_response(room, code, room_participant_id)
+        if timeout_response is not None:
+            return timeout_response
         existing = _dialogue_report(room, room_participant_id, dialogue_number)
         if existing is not None:
             # Lost-response retries remain safe even after this dialogue has ended.
@@ -1749,6 +2161,9 @@ def submit_judgement(code):
         room, room_participant_id = _bound_room(code, room_participant_id)
         if room is None or not _chat_ready(room):
             return jsonify(error="Both participants must be ready in your assigned room."), 403
+        timeout_response = _room_timeout_response(room, code, room_participant_id)
+        if timeout_response is not None:
+            return timeout_response
         if room["current_claim"] is None:
             return jsonify(error="The opening claim must be available before submitting a judgement."), 403
         if room["participants"][room_participant_id] != "interviewer":
@@ -1819,6 +2234,9 @@ def continue_claim(code):
         room, room_participant_id = _bound_room(code, room_participant_id)
         if room is None or not _chat_ready(room):
             return jsonify(error="Both participants must be ready in your assigned room."), 403
+        timeout_response = _room_timeout_response(room, code, room_participant_id)
+        if timeout_response is not None:
+            return timeout_response
         if room["current_claim"] is None:
             return jsonify(error="The opening claim must be available before continuing."), 403
         if room["participants"][room_participant_id] != "interviewer":
@@ -1886,6 +2304,7 @@ def continue_claim(code):
         room["transition_end"] = transition_end # Store the transition deadline in the room
         room["transition_advanced"] = False
         room["transition_pending"] = set(room["participants"])
+        _sync_message_timeout(room, code.upper())
     return jsonify(status="ok"), 201
 
 TYPING_WINDOW_SECONDS = 3.0
@@ -1905,6 +2324,9 @@ def set_typing(code):
         room, room_participant_id = _bound_room(code, room_participant_id)
         if room is None or not _chat_ready(room):
             return jsonify(error="Both participants must be ready in your assigned room."), 403
+        timeout_response = _room_timeout_response(room, code, room_participant_id)
+        if timeout_response is not None:
+            return timeout_response
         if room["current_claim"] is None:
             return jsonify(error="The opening claim must be available before typing."), 403
         # Reject typing pings unless this participant's role is room["next_speaker"].
@@ -1941,6 +2363,9 @@ def get_room_messages(code):
         room, room_participant_id = _bound_room(code, room_participant_id)
         if room is None or not _chat_ready(room):
             return jsonify(error="Both participants must be ready in your assigned room."), 403
+        timeout_response = _room_timeout_response(room, code, room_participant_id)
+        if timeout_response is not None:
+            return timeout_response
 
         messages = [
             _message_for_client(message)
@@ -2013,8 +2438,14 @@ def get_room_messages(code):
             and not question_type_pending
             and not question_heat_pending
         )
+        message_timeout = _message_timeout_for_client(room, room_participant_id)
+        if message_timeout and message_timeout["phase"] == "confirmation":
+            # The presence decision is required before this owner's next message can be accepted.
+            can_send = False
+        caller_role = room["participants"][room_participant_id]
 
     response_data = dict(
+        message_timeout=message_timeout,
         messages=messages,
         partner_typing=partner_typing,
         can_send=can_send,
@@ -2030,7 +2461,7 @@ def get_room_messages(code):
     if interviewer_question_type_pending:
         # Keep category-workflow state out of the interviewee's response.
         response_data["question_type_pending"] = True
-    if room["participants"][room_participant_id] == "interviewer":
+    if caller_role == "interviewer":
         # Show judgement controls only when the server accepts the next protocol step.
         response_data["judgement_available"] = interviewer_judgement_available
     if interviewee_question_heat_turn_number is not None:

@@ -42,9 +42,25 @@ def _run_tables(run_id: str) -> tuple[MetaData, Table, Table]:
     """Define one run's raw event table and its single-row metadata table."""
     raw_table_name, metadata_table_name = _table_names(run_id)
     metadata = MetaData()
-    raw_table = Table(
-        raw_table_name,
+    raw_table = Table(raw_table_name, metadata, *_raw_columns(run_id))
+    run_metadata = Table(
+        metadata_table_name,
         metadata,
+        Column("study_run_id", String(32), primary_key=True),
+        Column("created_at", DateTime(timezone=True), nullable=False),
+        Column("schema_version", Integer, nullable=False),
+        Column("protocol_version", String(64), nullable=False),
+        Column("application_revision", String(64)),
+        Column("configuration", JSON, nullable=False),
+        Column("configuration_hash", String(64), nullable=False),
+    )
+    return metadata, raw_table, run_metadata
+
+
+def _raw_columns(run_id: str) -> list[Column]:
+    """Return fresh, identical column definitions for the two event stores."""
+    _table_names(run_id)
+    return [
         Column("event_id", String(64), primary_key=True),
         Column("study_run_id", String(32), nullable=False, server_default=text(f"'{run_id}'")),
         Column("participant_id", String(64)),
@@ -58,19 +74,13 @@ def _run_tables(run_id: str) -> tuple[MetaData, Table, Table]:
         Column("ended_at", DateTime(timezone=True)),
         Column("duration_seconds", Float),
         Column("event_data", JSON, nullable=False),
-    )
-    run_metadata = Table(
-        metadata_table_name,
-        metadata,
-        Column("study_run_id", String(32), primary_key=True),
-        Column("created_at", DateTime(timezone=True), nullable=False),
-        Column("schema_version", Integer, nullable=False),
-        Column("protocol_version", String(64), nullable=False),
-        Column("application_revision", String(64)),
-        Column("configuration", JSON, nullable=False),
-        Column("configuration_hash", String(64), nullable=False),
-    )
-    return metadata, raw_table, run_metadata
+    ]
+
+
+def _unfinished_table(run_id: str) -> Table:
+    """Define the separate append-only store without changing _run_tables' API."""
+    _table_names(run_id)
+    return Table(f"unfinished_{run_id}", MetaData(), *_raw_columns(run_id))
 
 
 def _configuration_hash(configuration: dict[str, Any]) -> str:
@@ -89,21 +99,22 @@ def initialize_study_run(
     application_revision: str | None = None,
     replace_existing: bool = False,
 ) -> bool:
-    """Create run tables, optionally replacing both tables and all stored run data."""
+    """Create a fresh run's three tables, or validate an already complete initialization."""
     if not isinstance(configuration, dict):
         raise ValueError("Run configuration must be a JSON object.")
     if not isinstance(protocol_version, str) or not protocol_version.strip():
         raise ValueError("Protocol version must be a non-empty string.")
 
     metadata, raw_table, run_metadata = _run_tables(run_id)
-    expected_tables = {raw_table.name, run_metadata.name}
+    unfinished = _unfinished_table(run_id)
+    expected_tables = {raw_table.name, run_metadata.name, unfinished.name}
     existing_tables = set(inspect(engine).get_table_names()) & expected_tables
     configuration_hash = _configuration_hash(configuration)
 
     # Keep existing run data immutable unless the caller explicitly requests a reset.
     if existing_tables and not replace_existing:
         if existing_tables != expected_tables:
-            raise ValueError("Only one run table exists; refusing to modify a partial run initialization.")
+            raise ValueError("A partial run initialization exists; use a new run ID. Existing tables were not modified.")
         with engine.connect() as connection:
             saved = connection.execute(
                 select(run_metadata).where(run_metadata.c.study_run_id == run_id)
@@ -121,8 +132,10 @@ def initialize_study_run(
     # Replace only this run's known tables in one transaction when a reset was requested.
     with engine.begin() as connection:
         if existing_tables:
+            unfinished.drop(connection, checkfirst=True)
             metadata.drop_all(connection, tables=[raw_table, run_metadata], checkfirst=True)
         metadata.create_all(connection)
+        unfinished.create(connection)
         # Store a fresh metadata snapshot alongside the newly created raw-event table.
         connection.execute(run_metadata.insert().values(
             study_run_id=run_id,
@@ -138,18 +151,25 @@ def initialize_study_run(
 
 def insert_raw_events(connection: Connection, run_id: str, events: list[dict[str, Any]]) -> int:
     """Insert buffered events once, omitting study_run_id so the table default supplies it."""
+    _, raw_table, _ = _run_tables(run_id)
+    return _insert_events(connection, raw_table, events, close_existing_intervals=True)
+
+
+def _insert_events(
+    connection: Connection, raw_table: Table, events: list[dict[str, Any]],
+    *, close_existing_intervals: bool = False,
+) -> int:
+    """Reuse row validation/conversion; unfinished retries never update an existing row."""
     if not events:
         return 0
 
-    # Define the dynamic table only after validating the run suffix used in its SQL name.
-    _, raw_table, _ = _run_tables(run_id)
     event_ids = [event.get("event_id") for event in events]
     if any(not isinstance(event_id, str) or not event_id for event_id in event_ids):
         raise ValueError("Every raw event must have a non-empty event_id.")
     if len(set(event_ids)) != len(event_ids):
         raise ValueError("A raw event batch cannot contain duplicate event_id values.")
 
-    # Find existing IDs so retries do not duplicate events and later interval closures can update their rows.
+    # Finished storage keeps its legacy interval-closure behavior; unfinished is insert-only.
     existing_rows = {
         row["event_id"]: row
         for row in connection.execute(
@@ -167,6 +187,8 @@ def insert_raw_events(connection: Connection, run_id: str, events: list[dict[str
             raise ValueError("Raw events require an event_type and one event_data object.")
         existing = existing_rows.get(event["event_id"])
         if existing is not None:
+            if not close_existing_intervals:
+                continue
             # Intervals are buffered open at feedback, then closed later by the next page or study-completion request.
             updates = {}
             if event.get("ended_at") is not None and existing["ended_at"] is None:
@@ -204,6 +226,15 @@ def persist_raw_events(engine: Engine, run_id: str, events: list[dict[str, Any]]
         return insert_raw_events(connection, run_id, events)
 
 
+def persist_unfinished_raw_events(engine: Engine, run_id: str, events: list[dict[str, Any]]) -> int:
+    """Atomically append both participants' events, idempotently by event_id, with no updates."""
+    unfinished = _unfinished_table(run_id)
+    if not events:
+        return 0
+    with engine.begin() as connection:
+        return _insert_events(connection, unfinished, events)
+
+
 def load_study_configuration(path: Path) -> dict[str, Any]:
     """Load and validate study settings while snapshotting editable participant materials."""
     try:
@@ -225,6 +256,17 @@ def load_study_configuration(path: Path) -> dict[str, Any]:
                 reject_secret_keys(child, f"{location}[{index}]")
 
     reject_secret_keys(value)
+
+    # Old config files acquire explicit effective defaults in new snapshots, never saved metadata.
+    timeout_defaults = {"message_seconds": 30, "confirmation_seconds": 10, "extension_seconds": 20}
+    timeouts = value.get("message_timeouts", {})
+    if not isinstance(timeouts, dict) or set(timeouts) - set(timeout_defaults):
+        raise click.ClickException("message_timeouts must be an object containing only message_seconds, confirmation_seconds, extension_seconds.")
+    for name, seconds in timeouts.items():
+        # Whole seconds bounded to one day avoid non-finite, fractional and impractical deadlines.
+        if type(seconds) is not int or not 1 <= seconds <= 86400:
+            raise click.ClickException(f"message_timeouts.{name} must be a positive whole number of seconds (1–86400).")
+    value["message_timeouts"] = {**timeout_defaults, **{name: int(seconds) for name, seconds in timeouts.items()}}
 
     # Snapshot the exact ordered cities used by screening and exports into the run metadata.
     value["candidate_cities_source"] = CANDIDATE_CITIES_SOURCE
@@ -292,8 +334,11 @@ def load_study_configuration(path: Path) -> dict[str, Any]:
         if not isinstance(participant_materials, dict):
             raise click.ClickException("participant_materials must be a JSON object.")
         snapshots = {}
-        for material_name in ("consent", "general_instructions", "debriefing"):
-            material_path = participant_materials.get(material_name)
+        material_paths = dict(participant_materials)
+        # Snapshot the rendered exit source without changing the existing role instruction sources.
+        material_paths.setdefault("unfinished_study_ended", "app/templates/unfinished_study_ended.html")
+        for material_name in ("consent", "general_instructions", "debriefing", "unfinished_study_ended"):
+            material_path = material_paths.get(material_name)
             if not isinstance(material_path, str) or not material_path.strip():
                 raise click.ClickException(f"participant_materials.{material_name} must be a file path.")
             source_path = Path(material_path)
@@ -320,7 +365,7 @@ def register_run_table_commands(app: Flask) -> None:
     @click.option("--config", "config_path", type=click.Path(path_type=Path, exists=True, dir_okay=False), required=True)
     @click.option("--protocol-version", required=True)
     @click.option("--application-revision", default=None)
-    @click.option("--replace-existing", is_flag=True, help="Delete and recreate both run tables, including all raw events.")
+    @click.option("--replace-existing", is_flag=True, help="DEVELOPMENT ONLY: delete and recreate all three run tables and all their events.")
     def init_study_run_command(
         run_id: str,
         config_path: Path,
@@ -328,7 +373,7 @@ def register_run_table_commands(app: Flask) -> None:
         application_revision: str | None,
         replace_existing: bool,
     ) -> None:
-        """Initialize run tables, optionally deleting both tables before recreation."""
+        """Initialize run tables; replacement is destructive and development-only."""
         configuration = load_study_configuration(config_path)
         # Refuse to initialize a participant run that declares mandatory verification while the app has it disabled.
         if configuration.get("human_verification_required") is True and current_app.config.get("TURNSTILE_ENABLED") is not True:
@@ -352,4 +397,5 @@ def register_run_table_commands(app: Flask) -> None:
             action = "Initialized"
         else:
             action = "Already initialized"
-        click.echo(f"{action} {raw_table} and {metadata_table}.")
+        click.echo(f"{action} {raw_table}, {metadata_table} and unfinished_{run_id}.")
+

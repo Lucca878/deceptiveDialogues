@@ -1,6 +1,11 @@
 {
   "dialogue_count": 10,
   "questions_per_dialogue": 10,
+  "message_timeouts": {
+    "message_seconds": 30,
+    "confirmation_seconds": 10,
+    "extension_seconds": 20
+  },
   "screening_version": "english-cities-v1",
   "question_types": [
     "open-ended",
@@ -33,6 +38,7 @@
   "participant_materials": {
     "consent": "app/templates/participant_materials/consent.html",
     "general_instructions": "app/templates/participant_materials/general_instructions.html",
-    "debriefing": "app/templates/participant_materials/debriefing.html"
+    "debriefing": "app/templates/participant_materials/debriefing.html",
+    "unfinished_study_ended": "app/templates/unfinished_study_ended.html"
   }
 }

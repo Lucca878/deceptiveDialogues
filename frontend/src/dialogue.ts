@@ -24,6 +24,14 @@ const questionProgressFill = getElement<HTMLSpanElement>("#question-progress-fil
 const reportControls = getElement<HTMLDivElement>("#report-controls");
 const reportButton = getElement<HTMLButtonElement>("#report-inappropriate");
 const reportStatus = getElement<HTMLParagraphElement>("#report-status");
+const dialogueError = getElement<HTMLParagraphElement>("#dialogue-error");
+const presenceDialog = getElement<HTMLDialogElement>("#presence-dialog");
+const presenceCountdown = getElement<HTMLParagraphElement>("#presence-countdown");
+const presenceStatus = getElement<HTMLParagraphElement>("#presence-status");
+const presenceYes = getElement<HTMLButtonElement>("#presence-yes");
+const presenceNo = getElement<HTMLButtonElement>("#presence-no");
+const partnerLeftDialog = getElement<HTMLDialogElement>("#partner-left-dialog");
+const partnerLeftNext = getElement<HTMLButtonElement>("#partner-left-next");
 const role = sessionStorage.getItem("chat-role"); // User's role in the chat (interviewer or interviewee)
 const transitionPanel = getElement<HTMLDivElement>("#transition-panel"); // Shared waiting/countdown panel
 const transitionMessage = getElement<HTMLParagraphElement>("#transition-message"); // Neutral status before the shared countdown
@@ -96,6 +104,149 @@ if (
   let questionHeatDialogueNumber: number | null = null; // Server-reported dialogue used to reject stale rating retries.
   let questionHeatTurnNumber: number | null = null; // Server-reported turn used to reject stale rating retries.
   let messageRequestPending = false; // Prevents duplicate message submissions while the server is processing one.
+  let stopped = false;
+  let pollTimer: number | undefined;
+  let typingRequestPending = false;
+  let presenceRequestPending = false;
+  let returnFocus: HTMLElement | null = null;
+  type MessageTimeout = {
+    turn_id: string;
+    phase: "writing" | "confirmation" | "extension";
+    seconds_remaining: number;
+  };
+  type TerminalResponse = {
+    study_terminated?: boolean;
+    termination_url?: string;
+    departure_status?: "left" | "partner_left";
+  };
+  let confirmation: { turnId: string; answered: boolean } | null = null;
+
+  function showActionError(message: string): void {
+    if (stopped) return;
+    dialogueError.textContent = message;
+    dialogueError.hidden = false;
+  }
+
+  function stopActivity(): void {
+    stopped = true;
+    canSend = false;
+    window.clearTimeout(pollTimer);
+    typingIndicator.hidden = true;
+    document.querySelectorAll<HTMLInputElement | HTMLButtonElement | HTMLSelectElement>(
+      "main input, main button, main select",
+    ).forEach((control) => { control.disabled = true; });
+    if (presenceDialog.open) presenceDialog.close();
+    confirmation = null;
+  }
+
+  function handleTerminal(data: TerminalResponse): boolean {
+    if (stopped) return true; // Ignore late responses, including simultaneous terminal responses.
+    if (data.study_terminated !== true) return false;
+    stopActivity();
+    // Only the agreed local route is accepted, never an arbitrary redirect target.
+    const target = data.termination_url === "/study-ended" ? data.termination_url : "/study-ended";
+    if (data.departure_status === "partner_left") {
+      partnerLeftNext.addEventListener("click", () => window.location.replace(target), { once: true });
+      partnerLeftDialog.showModal();
+      partnerLeftNext.focus();
+    } else {
+      window.location.replace(target);
+    }
+    return true;
+  }
+
+  async function readApiResponse<T extends object>(response: Response): Promise<(T & TerminalResponse) | null> {
+    const data = await response.json() as T & TerminalResponse;
+    return handleTerminal(data) ? null : data;
+  }
+
+  // Native modal focus containment plus explicit Tab handling when all buttons are pending.
+  [presenceDialog, partnerLeftDialog].forEach((dialog) => {
+    dialog.addEventListener("cancel", (event) => event.preventDefault());
+    dialog.addEventListener("keydown", (event) => {
+      if (event.key !== "Tab") return;
+      const buttons = Array.from(dialog.querySelectorAll<HTMLButtonElement>("button:not(:disabled)"));
+      const first = buttons[0];
+      const last = buttons[buttons.length - 1];
+      if (!first) {
+        event.preventDefault();
+        dialog.focus();
+      } else if (event.shiftKey && (document.activeElement === first || document.activeElement === dialog)) {
+        event.preventDefault();
+        last.focus();
+      } else if (!event.shiftKey && (document.activeElement === last || document.activeElement === dialog)) {
+        event.preventDefault();
+        first.focus();
+      }
+    });
+  });
+
+  function renderMessageTimeout(timeout: MessageTimeout | null | undefined): void {
+    if (stopped) return;
+    if (timeout?.phase !== "confirmation") {
+      confirmation = null;
+      if (presenceDialog.open) {
+        presenceDialog.close();
+        if (returnFocus?.isConnected && !returnFocus.matches(":disabled") && returnFocus.getClientRects().length) {
+          returnFocus.focus();
+        } else if (!input.disabled && !input.hidden) input.focus();
+      }
+      return;
+    }
+    if (confirmation?.turnId !== timeout.turn_id) {
+      confirmation = { turnId: timeout.turn_id, answered: false };
+      presenceStatus.textContent = "";
+    }
+    // Display only the latest server value; zero never triggers a local decision.
+    presenceCountdown.textContent = `Time remaining to confirm: ${Math.max(0, Math.ceil(timeout.seconds_remaining))} seconds.`;
+    presenceYes.disabled = presenceNo.disabled = presenceRequestPending || confirmation.answered;
+    if (!presenceDialog.open) {
+      returnFocus = document.activeElement instanceof HTMLElement ? document.activeElement : input;
+      presenceDialog.showModal();
+      if (!presenceYes.disabled) presenceYes.focus();
+      else presenceDialog.focus();
+    }
+  }
+
+  async function submitPresence(present: boolean): Promise<void> {
+    if (stopped || !confirmation || confirmation.answered || presenceRequestPending) return;
+    const submittedConfirmation = confirmation;
+    presenceRequestPending = true;
+    presenceYes.disabled = presenceNo.disabled = true;
+    presenceStatus.textContent = "Saving your response…";
+    presenceDialog.focus();
+    try {
+      const response = await fetch(`/api/rooms/${encodeURIComponent(activeRoomCode)}/presence`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          room_participant_id: activeRoomParticipantId,
+          turn_id: submittedConfirmation.turnId,
+          present,
+        }),
+      });
+      const data = await readApiResponse<{ ok?: boolean; error?: string }>(response);
+      if (!data) return;
+      if (!response.ok || data.ok !== true) throw new Error(data.error ?? "Could not save your response. Please try again.");
+      if (confirmation !== submittedConfirmation) return;
+      submittedConfirmation.answered = true;
+      presenceStatus.textContent = "Response saved. Waiting for the study to update…";
+      // Only a subsequent poll may close this prompt or grant more writing time.
+    } catch (error) {
+      if (stopped || confirmation !== submittedConfirmation) return;
+      presenceStatus.textContent = error instanceof TypeError
+        ? "Could not connect. Please try again."
+        : error instanceof Error ? error.message : "Could not save your response. Please try again.";
+    } finally {
+      presenceRequestPending = false;
+      if (!stopped && confirmation) {
+        presenceYes.disabled = presenceNo.disabled = confirmation.answered;
+      }
+    }
+  }
+  presenceYes.addEventListener("click", () => void submitPresence(true));
+  presenceNo.addEventListener("click", () => void submitPresence(false));
+
   let reportState = {
     dialogueNumber: null as number | null,
     available: false,
@@ -105,6 +256,7 @@ if (
   };
 
   function renderReportControls(): void {
+    if (stopped) return;
     reportControls.hidden = !reportState.available;
     reportButton.hidden = reportState.recorded;
     reportButton.disabled = !reportState.available || reportState.pending || reportState.recorded;
@@ -114,7 +266,7 @@ if (
   }
 
   reportButton.addEventListener("click", async () => {
-    if (!reportState.available || reportState.pending || reportState.recorded || reportState.dialogueNumber === null) return;
+    if (stopped || !reportState.available || reportState.pending || reportState.recorded || reportState.dialogueNumber === null) return;
     // Keep this request bound to its dialogue, independently of chat and later polls.
     const submittedState = reportState;
     submittedState.pending = true;
@@ -129,17 +281,19 @@ if (
           dialogue_number: submittedState.dialogueNumber,
         }),
       });
+      const data = await readApiResponse<{ error?: string }>(response);
+      if (!data) return;
       if (response.ok) {
         if (reportState !== submittedState) return;
         submittedState.recorded = true;
       } else {
-        const data = await response.json() as { error?: string };
         if (reportState !== submittedState || submittedState.recorded) return;
         submittedState.status = typeof data.error === "string"
           ? data.error
           : "Could not record your report. Please try again.";
       }
     } catch {
+      if (stopped) return;
       if (reportState !== submittedState || submittedState.recorded) return;
       submittedState.status = "Could not record your report. Please try again.";
     } finally {
@@ -241,7 +395,7 @@ if (
   }
 
   function moveMaze(direction: MazeDirection): void {
-    if (!mazeBoard || !mazeStatus) return;
+    if (stopped || !mazeBoard || !mazeStatus) return;
     const offsets: Record<MazeDirection, [number, number]> = {
       up: [-1, 0],
       down: [1, 0],
@@ -296,18 +450,24 @@ if (
 
   function pingTyping(): void { // Sends a typing ping to the server to indicate that the participant is currently typing
     // Send typing pings only while the server says this participant may speak.
-    if (!canSend) return; // Do not send typing pings if the server does not allow this participant to send messages
+    if (stopped || presenceDialog.open || typingRequestPending || !canSend) return; // Do not send typing pings outside an actionable turn.
     if (!openingClaimReceived) return;  // Do not send typing pings until the opening claim has been received
     const now = Date.now(); // Current timestamp in milliseconds
     if (now - lastTypingPing < 2000) return; // Throttle typing pings to at most one every 2 seconds
     lastTypingPing = now; // Update the timestamp of the last typing ping
+    typingRequestPending = true;
 
     void fetch(`/api/rooms/${encodeURIComponent(activeRoomCode)}/typing`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ room_participant_id: activeRoomParticipantId }),
+    }).then(async (response) => {
+      const data = await readApiResponse<{ error?: string }>(response);
+      if (data && !response.ok && data.error) showActionError(data.error);
     }).catch(() => {
       // Typing pings are best-effort only. Failures are silently ignored.
+    }).finally(() => {
+      typingRequestPending = false;
     });
   }
 
@@ -337,13 +497,14 @@ if (
   }
 
   async function pollMessages(): Promise<void> { // Polls for new messages and updates the chat UI
+    if (stopped) return;
     try {
       const query = new URLSearchParams({
         room_participant_id: activeRoomParticipantId, // Identify the bound room membership to the server.
         after_id: String(lastMessageId), // Only fetch messages after the last known message ID
       });
       const response = await fetch(`/api/rooms/${encodeURIComponent(activeRoomCode)}/messages?${query}`); // Fetch new messages from the server
-      const data = await response.json() as {
+      const data = await readApiResponse<{
         messages?: Array<{
           id: number;
           room_participant_id: string;
@@ -366,7 +527,9 @@ if (
         transition_complete?: boolean;
         error?: string;
         seconds_remaining?: number;
-      };
+        message_timeout?: MessageTimeout | null;
+      }>(response);
+      if (!data) return;
       if (!response.ok) throw new Error(data.error ?? "Could not load messages."); // Throw an error if the response is not OK
       const reportDialogueNumber = Number.isInteger(data.dialogue_number) && data.dialogue_number! > 0
         ? data.dialogue_number!
@@ -409,10 +572,12 @@ if (
         transitionCountdown.textContent = String(secondsRemaining);
       }
       if (data.dialogue_complete === true) {
+        stopActivity();
         window.location.replace("/feedback"); // Open the guarded feedback URL when the server reports completion.
         return;
       }
       if (data.transition_complete === true) {
+        stopActivity();
         window.location.replace("/dialogue"); // Navigate to the next dialogue after this participant's transition signal.
         return;
       }
@@ -482,10 +647,13 @@ if (
       if (questionTypeSelect) {
         questionTypeSelect.disabled = !selectingQuestionType || messageRequestPending || !questionTypePending;
       }
+      renderMessageTimeout(data.message_timeout);
     } catch (error) {
+      if (stopped) return;
+      showActionError(error instanceof Error ? error.message : "Could not load messages.");
       console.error(error instanceof Error ? error.message : "Could not load messages."); // Log any errors encountered during message polling
     } finally {
-      window.setTimeout(() => void pollMessages(), 1000); // Schedule the next poll after 1 second
+      if (!stopped) pollTimer = window.setTimeout(() => void pollMessages(), 1000); // Never overlap polls or resume after termination.
     }
   }
 
@@ -495,7 +663,7 @@ if (
 
   function setQuestionTypeStep(show: boolean): void {
     // Keep the text composer and category selector mutually exclusive for interviewer turns.
-    if (!questionTypeSelect || !questionTypeStep) return;
+    if (stopped || !questionTypeSelect || !questionTypeStep) return;
     selectingQuestionType = show;
     input.hidden = show;
     input.disabled = show || !canSend || !openingClaimReceived;
@@ -510,7 +678,7 @@ if (
 
   function setQuestionHeatStep(show: boolean): void {
     // Replace the interviewee's message field with the required rating while they wait for the next question.
-    if (!questionHeatStep) return;
+    if (stopped || !questionHeatStep) return;
     selectingQuestionHeat = show;
     questionHeatStep.hidden = !show;
     questionHeatStep.disabled = !show;
@@ -524,6 +692,7 @@ if (
 
   questionHeatRadios.forEach((radio) => {
     radio.addEventListener("change", () => {
+      if (stopped) return;
       if (questionHeatError) questionHeatError.hidden = true;
       if (selectingQuestionHeat) sendButton.disabled = messageRequestPending || !hasQuestionHeatRating();
     });
@@ -534,17 +703,20 @@ if (
   let confidenceSliderTouched = false; // Require an explicit slider interaction even when its initial value is valid.
   if (confidenceInput && confidenceOutput) {
     confidenceInput.addEventListener("input", () => {
+      if (stopped) return;
       confidenceOutput.value = confidenceInput.value;
       confidenceSliderTouched = true;
       if (judgementConfidenceSubmit) judgementConfidenceSubmit.disabled = false;
     });
     // Pointer/touch interaction counts even when the participant selects the slider's existing value.
     confidenceInput.addEventListener("pointerdown", () => {
+      if (stopped) return;
       confidenceSliderTouched = true;
       if (judgementConfidenceSubmit) judgementConfidenceSubmit.disabled = false;
     });
     // Allow keyboard users to unlock Submit by operating the range control too.
     confidenceInput.addEventListener("keydown", (event: KeyboardEvent) => {
+      if (stopped) return;
       if (["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Home", "End", "PageUp", "PageDown"].includes(event.key)) {
         confidenceSliderTouched = true;
         if (judgementConfidenceSubmit) judgementConfidenceSubmit.disabled = false;
@@ -554,12 +726,13 @@ if (
   // Enable truth submission only after one of the required radio choices is selected.
   judgementForm?.querySelectorAll<HTMLInputElement>('input[name="truth"]').forEach((choice) => {
     choice.addEventListener("change", () => {
+      if (stopped) return;
       if (judgementTruthSubmit) judgementTruthSubmit.disabled = false;
     });
   });
   // Show the confidence step only after a truth choice has been made.
   function advanceToConfidence(): void {
-    if (!judgementForm || !judgementTruthStep || !judgementConfidenceStep) return;
+    if (stopped || !judgementForm || !judgementTruthStep || !judgementConfidenceStep) return;
     const selectedTruth = judgementForm.querySelector<HTMLInputElement>('input[name="truth"]:checked');
     if (!selectedTruth) {
       judgementForm.querySelector<HTMLInputElement>('input[name="truth"]')?.reportValidity();
@@ -577,6 +750,7 @@ if (
   // Add a submit handler for the optional judgement form; prevent native navigation and POST its truth/confidence values as JSON to the judgement endpoint.
   async function submitJudgement(event: Event) {
     event.preventDefault(); // Prevent the default form submission behavior
+    if (stopped || judgementFields?.disabled) return;
     if (judgementForm && judgementFields) { // Only the interviewer page has judgement controls.
       const formData = new FormData(judgementForm);
       const truth = formData.get("truth");
@@ -589,9 +763,10 @@ if (
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ room_participant_id: activeRoomParticipantId, judgement: truth, confidence: Number(confidence) }),
         });
-        if (!response.ok) throw new Error("Could not submit judgement.");
         // Read the one-time response body once; correctness is present only in the feedback condition.
-        const result = await response.json() as { correct?: boolean };
+        const result = await readApiResponse<{ correct?: boolean; error?: string }>(response);
+        if (!result) return;
+        if (!response.ok) throw new Error(result.error ?? "Could not submit judgement.");
         if (judgementStatus) {
           if (typeof result.correct === "boolean") {
             // Show accuracy feedback and wait for the interviewer to choose Continue.
@@ -618,7 +793,9 @@ if (
           }
         }
       } catch (error) {
+        if (stopped) return;
         judgementFields.disabled = false; // Let the interviewer retry when the request fails.
+        showActionError(error instanceof Error ? error.message : "Could not submit judgement.");
         console.error(error instanceof Error ? error.message : "Could not submit judgement.");
       }
     }
@@ -628,7 +805,7 @@ if (
   }
 
   async function continueToNextClaim() {
-    if (!continueButton) return;
+    if (stopped || !continueButton || continueButton.disabled) return;
     continueButton.disabled = true; // Prevent duplicate Continue requests while this one is processing.
     try {
       const response = await fetch(`/api/rooms/${encodeURIComponent(activeRoomCode)}/continue`, {
@@ -636,10 +813,14 @@ if (
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ room_participant_id: activeRoomParticipantId }),
       }); // Ask the server to advance the room after this judgement.
-      if (!response.ok) throw new Error("Could not continue to the next claim.");
+      const data = await readApiResponse<{ error?: string }>(response);
+      if (!data) return;
+      if (!response.ok) throw new Error(data.error ?? "Could not continue to the next claim.");
       // Keep both participants on this page so polling can show the shared countdown.
     } catch (error) {
+      if (stopped) return;
       continueButton.disabled = false; // Allow a retry if the server could not advance the room.
+      showActionError(error instanceof Error ? error.message : "Could not continue to the next claim.");
       console.error(error instanceof Error ? error.message : "Could not continue to the next claim.");
     }
   }
@@ -651,7 +832,8 @@ if (
   form.addEventListener("submit", (event) => {
     event.preventDefault(); // Prevent the default form submission behavior
 
-    if (!openingClaimReceived || messageRequestPending) return;
+    if (stopped || presenceDialog.open || !openingClaimReceived || messageRequestPending) return;
+    dialogueError.hidden = true;
     if (questionTypeSelect && selectingQuestionType) {
       // Submit the category for the already-sent question before enabling the interviewee's reply.
       const questionType = questionTypeSelect.value;
@@ -668,21 +850,27 @@ if (
         body: JSON.stringify({ room_participant_id: activeRoomParticipantId, question_type: questionType }),
       })
         .then(async (response) => {
-          const data = await response.json() as { error?: string };
+          const data = await readApiResponse<{ error?: string }>(response);
+          if (!data) return;
           if (!response.ok) throw new Error(data.error ?? "Could not save the question type.");
           questionTypeSelect.value = "";
           setQuestionTypeStep(false);
         })
         .catch((error: unknown) => {
+          if (stopped) return;
+          showActionError(error instanceof Error ? error.message : "Could not save the question type.");
           console.error(error instanceof Error ? error.message : "Could not save the question type.");
         })
         .finally(() => {
+          if (stopped) return;
           // Leave the category available for retry if the server did not accept it.
           messageRequestPending = false;
           questionTypeSelect.disabled = !selectingQuestionType;
           sendButton.disabled = !selectingQuestionType;
-          if (selectingQuestionType) questionTypeSelect.focus();
-          else if (canSend) input.focus();
+          if (!presenceDialog.open) {
+            if (selectingQuestionType) questionTypeSelect.focus();
+            else if (canSend) input.focus();
+          }
         });
       return;
     }
@@ -705,7 +893,8 @@ if (
         }),
       })
         .then(async (response) => {
-          const data = await response.json() as { error?: string };
+          const data = await readApiResponse<{ error?: string }>(response);
+          if (!data) return;
           if (!response.ok) throw new Error(data.error ?? "Could not save your rating.");
           questionHeatRadios.forEach((radio) => { radio.checked = false; });
           if (questionHeatError) {
@@ -715,6 +904,7 @@ if (
           setQuestionHeatStep(false);
         })
         .catch((error: unknown) => {
+          if (stopped) return;
           if (questionHeatError) {
             questionHeatError.textContent = error instanceof Error ? error.message : "Could not save your rating.";
             questionHeatError.hidden = false;
@@ -722,6 +912,7 @@ if (
           console.error(error instanceof Error ? error.message : "Could not save your rating.");
         })
         .finally(() => {
+          if (stopped) return;
           // Keep the rating available for retry if the server did not accept it.
           messageRequestPending = false;
           if (questionHeatStep) questionHeatStep.disabled = !selectingQuestionHeat;
@@ -729,6 +920,7 @@ if (
           sendButton.disabled = selectingQuestionHeat
             ? !hasQuestionHeatRating()
             : !canSend || !openingClaimReceived;
+          if (presenceDialog.open) return;
           if (selectingQuestionHeat) {
             questionHeatRadios[0]?.focus();
           } else if (openingClaimReceived) {
@@ -738,7 +930,7 @@ if (
       return;
     }
     const text = input.value.trim(); // Get the trimmed text from the input field
-    if (!text) return; // Do nothing if the input is empty
+    if (!text || !canSend) return; // Do nothing if the input is empty or the server has not allowed this turn.
 
     messageRequestPending = true;
     input.disabled = true;
@@ -753,7 +945,7 @@ if (
       }),
     }) // Handle the server response for the new message
       .then(async (response) => { // Process the server response for the new message
-        const data = await response.json() as {
+        const data = await readApiResponse<{
           message?: {
             id: number;
             room_participant_id: string;
@@ -762,7 +954,8 @@ if (
             is_claim?: boolean;
           };
           error?: string;
-        };
+        }>(response);
+        if (!data) return;
         if (!response.ok || !data.message) throw new Error(data.error ?? "Could not send message."); // Throw an error if the message could not be sent
         canSend = false; // The server has switched the turn; wait for polling to confirm the next permission
         renderMessage(data.message); // Render the newly sent message in the chat UI
@@ -771,13 +964,16 @@ if (
           // Ask for the category only after the server has accepted and displayed the message.
           questionTypeSelect.value = "";
           setQuestionTypeStep(true);
-          questionTypeSelect.focus();
+          if (!presenceDialog.open) questionTypeSelect.focus();
         }
       })
       .catch((error: unknown) => {
+        if (stopped) return;
+        showActionError(error instanceof Error ? error.message : "Could not send message.");
         console.error(error instanceof Error ? error.message : "Could not send message."); // Log any errors encountered while sending the message
       })
       .finally(() => {
+        if (stopped) return;
         // Keep controls disabled until both the request and server turn state allow another message.
         messageRequestPending = false;
         input.disabled = selectingQuestionType || selectingQuestionHeat || !canSend || !openingClaimReceived;
@@ -789,6 +985,7 @@ if (
         if (questionTypeSelect) {
           questionTypeSelect.disabled = !selectingQuestionType;
         }
+        if (presenceDialog.open) return;
         if (selectingQuestionType) {
           questionTypeSelect?.focus(); // Return focus to the category control if submission failed.
         } else if (selectingQuestionHeat) {

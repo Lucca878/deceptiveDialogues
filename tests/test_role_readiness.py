@@ -14,14 +14,19 @@ from app.run_tables import initialize_study_run
 
 class RoleReadinessTests(unittest.TestCase):
     def setUp(self):
-        config = patch.dict(server.app.config, TURNSTILE_ENABLED=False)
+        config = patch.dict(server.app.config, TURNSTILE_ENABLED=False, TIMEOUT_SWEEPER_ENABLED=False)
         config.start()
         self.addCleanup(config.stop)
+        # Protocol tests do not advance writing time unless they explicitly opt in.
+        clock = patch("server._timeout_now", return_value=1000.0)
+        clock.start()
+        self.addCleanup(clock.stop)
         with server.app.app_context():
             # Drop dynamic run tables explicitly because they are not registered in Flask-SQLAlchemy's fixed metadata.
             with db.engine.begin() as connection:
                 connection.execute(text("DROP TABLE IF EXISTS raw_test"))
                 connection.execute(text("DROP TABLE IF EXISTS metadata_test"))
+                connection.execute(text("DROP TABLE IF EXISTS unfinished_test"))
             # Create the raw event destination that the production initializer prepares before participant collection.
             initialize_study_run(
                 db.engine,
@@ -47,6 +52,7 @@ class RoleReadinessTests(unittest.TestCase):
             with db.engine.begin() as connection:
                 connection.execute(text("DROP TABLE IF EXISTS raw_test"))
                 connection.execute(text("DROP TABLE IF EXISTS metadata_test"))
+                connection.execute(text("DROP TABLE IF EXISTS unfinished_test"))
 
     def eligible_client(self):
         """Use separate real consent, screening and pre-match sessions."""

@@ -17,7 +17,7 @@
       </div>
       <!-- Let participants continue to the server-guarded final page after reading the debriefing. -->
       <div class="consent-actions">
-        <a class="button travel-primary" href="{{ url_for('study_ended') }}">Finish study</a>
+        <a class="button travel-primary" href="{{ completion_url if unfinished_partner else url_for('study_ended') }}">Finish study</a>
       </div>
     </section>
   </main>

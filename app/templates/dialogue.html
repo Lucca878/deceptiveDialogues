@@ -151,8 +151,24 @@
         <button class="report-button" id="report-inappropriate" type="button" aria-describedby="report-status" disabled>Report inappropriate behaviour from your dialogue partner.</button>
         <p class="report-status" id="report-status" role="status" aria-live="polite" aria-atomic="true"></p>
       </div>
+      <p class="field-error" id="dialogue-error" role="alert" hidden></p>
     </section>
   </main>
+  <dialog class="study-dialog" id="presence-dialog" aria-labelledby="presence-title" aria-describedby="presence-countdown presence-status" tabindex="-1">
+    <h2 id="presence-title">Are you still there? Please confirm.</h2>
+    <p id="presence-countdown"></p>
+    <p id="presence-status" role="status" aria-live="polite" aria-atomic="true"></p>
+    <div class="study-dialog__actions">
+      <button class="button" id="presence-yes" type="button">Yes</button>
+      <button class="button" id="presence-no" type="button">No</button>
+    </div>
+  </dialog>
+  <dialog class="study-dialog" id="partner-left-dialog" aria-labelledby="partner-left-title" tabindex="-1">
+    <h2 id="partner-left-title">Your conversation partner is no longer there. The study has ended.</h2>
+    <div class="study-dialog__actions">
+      <button class="button" id="partner-left-next" type="button">Next</button>
+    </div>
+  </dialog>
   <script src="{{ url_for('static', filename='js/dialogue.js') }}" defer></script> <!-- Loads the JavaScript for handling the dialogue page interactions -->
 </body>
 </html>

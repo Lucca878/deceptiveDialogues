@@ -19,6 +19,7 @@ class HumanVerificationTests(unittest.TestCase):
     def setUp(self):
         config = patch.dict(server.app.config, {
             "TESTING": True,
+            "TIMEOUT_SWEEPER_ENABLED": False,
             "TURNSTILE_ENABLED": True,
             "TURNSTILE_SITE_KEY": "unit-test-public-key",
             "TURNSTILE_SECRET_KEY": "unit-test-private-key",

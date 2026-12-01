@@ -59,7 +59,7 @@ class FormParser(HTMLParser):
 
 class TravelScreeningTests(unittest.TestCase):
     def setUp(self):
-        config = patch.dict(server.app.config, TURNSTILE_ENABLED=False)
+        config = patch.dict(server.app.config, TURNSTILE_ENABLED=False, TIMEOUT_SWEEPER_ENABLED=False)
         config.start()
         self.addCleanup(config.stop)
         self.client = server.app.test_client()
@@ -421,7 +421,7 @@ class TravelScreeningTests(unittest.TestCase):
         self.assertEqual(assigned_category.status_code, 200)
         for client, pid in ((first, "first"), (second, "second")):
             received = client.get(f"/api/rooms/ROOM01/messages?room_participant_id={pid}").get_json()
-            expected_keys = {"messages", "partner_typing", "can_send", "question_number", "question_turns_ended", "dialogue_complete", "seconds_remaining", "transition_complete", "dialogue_number", "report_inappropriate", "report_available"}
+            expected_keys = {"message_timeout", "messages", "partner_typing", "can_send", "question_number", "question_turns_ended", "dialogue_complete", "seconds_remaining", "transition_complete", "dialogue_number", "report_inappropriate", "report_available"}
             if pid == interviewer_id:
                 expected_keys.add("judgement_available")
             self.assertEqual(set(received), expected_keys)

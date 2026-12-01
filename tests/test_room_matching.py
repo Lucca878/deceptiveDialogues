@@ -9,7 +9,7 @@ from screening_fixtures import retain_eligible_submission
 
 class RoomMatchingTests(unittest.TestCase):
     def setUp(self):
-        config = patch.dict(server.app.config, TURNSTILE_ENABLED=False)
+        config = patch.dict(server.app.config, TURNSTILE_ENABLED=False, TIMEOUT_SWEEPER_ENABLED=False)
         config.start()
         self.addCleanup(config.stop)
         self.clients = {}

@@ -4,7 +4,7 @@ Web interface for a game-based study collecting deceptive and truthful dialogues
 Two anonymous participants chat by text: an interviewer asks questions trying to
 determine credibility, the interviewee tries to convince them (truthfully or not).
 
-**Status:** Flask serves the study flow, pairs participants, and enforces the dialogue protocol. Active rooms and chats remain in process memory, while completed study records are archived to the configured SQLite database when feedback is submitted. The browser does not receive private condition, correctness, or interviewer question-category data unless the protocol permits it.
+**Status:** Flask serves the study flow, pairs participants, and enforces the dialogue protocol. Active rooms and chats remain in process memory. Finished study records are archived to SQLite when feedback is submitted; message-inactivity termination immediately archives both participants' accumulated records separately. The browser does not receive private condition, correctness, or interviewer question-category data unless the protocol permits it.
 
 ## Requirements
 
@@ -214,24 +214,24 @@ Flask serves the study pages and temporarily holds active screening submissions,
 
 ## Data collection
 
-The active collection stores run-specific raw event and metadata records in the configured database (`raw_<run_id>` and `metadata_<run_id>`). Active room state is still process-memory only, so a restart clears ongoing sessions; submitted records remain in the configured database. The export command reads raw events and creates separate participant/room CSV/JSON files; downloading the SQLite database file alone does **not** create those exports.
+The active collection stores run-specific events and metadata in the configured database: `raw_<run_id>` for the normal finished flow, `unfinished_<run_id>` for pairs terminated by message inactivity, and shared `metadata_<run_id>`. Active room state is still process-memory only, so a restart clears ongoing sessions; committed records remain in the configured database. Exports select one event store, never merge the two. Downloading the SQLite database file alone does **not** create CSV/JSON exports.
 
 ### Target raw-event design
 
-The run-specific tables, initializer, and raw-derived participant/room exports are implemented. The server buffers `human_verification_completed`, `study_started`, `consent_decided`, `screening_completed`, `instructions_completed`, `page_visit`, `room_paired`, `participant_ready`, `dialogue_started`, `message_sent`, `question_type_assigned`, `question_heat_rated`, `dialogue_report_recorded`, `dialogue_completed`, `judgement_submitted`, `dialogue_continued`, `feedback_submitted`, and `study_completed` events in memory. It batch-saves the accumulated events at feedback; the later completion handoff closes any open page interval and saves `study_completed`. Repeated feedback and completion requests use opaque event IDs to avoid duplicate rows. Feedback and handoff events are written only to the run-specific raw event table.
+The run-specific tables, initializer, and raw-derived participant/room exports are implemented. The server buffers `human_verification_completed`, `study_started`, `consent_decided`, `screening_completed`, `instructions_completed`, `page_visit`, `room_paired`, `participant_ready`, `dialogue_started`, `message_sent`, `question_type_assigned`, `question_heat_rated`, `dialogue_report_recorded`, `dialogue_completed`, `judgement_submitted`, `dialogue_continued`, `feedback_submitted`, and `study_completed` events in memory. The message-inactivity contract adds `message_timeout_prompted`, `message_presence_confirmed`, and `study_terminated` (described below). Normal completion batch-saves accumulated events at feedback; the later completion handoff closes any open page interval and saves `study_completed`. Terminated pairs instead save immediately and on later exit/debriefing/handoff actions to the unfinished table. Repeated persistence uses opaque event IDs to avoid duplicate rows.
 
-- Each collection run has a raw event table and a metadata table named `raw_<run_id>` and `metadata_<run_id>`. For the first run, these are `raw_test` and `metadata_test`.
+- Each newly initialized run has three tables: `raw_<run_id>`, `unfinished_<run_id>`, and `metadata_<run_id>`. For the test run these are `raw_test`, `unfinished_test`, and `metadata_test`. Legacy two-table runs remain exportable without migration.
 - The raw table includes `event_id`, `study_run_id`, `participant_id`, `room_id`, `room_code`, `event_type`, `dialogue_number`, `turn_number`, `occurred_at`, `started_at`, `ended_at`, `duration_seconds`, and `event_data`. Fields that do not apply to an event are nullable. `study_run_id` is assigned by the table's default and is not sent by the server.
 - `event_id` is an opaque unique key. `dialogue_number` and `turn_number` locate an event in the study flow. Names use lowercase `snake_case`; judgement fields retain the server's `judgement` spelling.
 - `participant_id` means the stable server-issued study participant ID. `room_participant_id` means the temporary ID used to bind a browser session to room membership. `room_id` is the opaque stable room ID; `room_code` is generated by the server for pairing and is not participant-entered. `prolific_id` is an external nullable ID, not a replacement for `participant_id`.
 - The server and browser room API now use `participant_id` only for the stable internal ID and `room_participant_id` for room membership. Existing signed cookies with `study_session_id` migrate to `participant_id` without changing the value. All persisted study data uses run-specific raw event tables.
 - `event_data` is one structured JSON object per event, containing event-specific values. `message_sent` stores the message text and role; `question_type_assigned` refers to its question's `event_id`; `question_heat_rated` is recorded by the interviewee after answering, with `target_event_id` referencing the interviewer question and integer `heat_rating` from 1 (very cold) to 5 (very hot; felt like it might expose them); `judgement_submitted` stores judgement, confidence, and correctness.
 - The first study event is `human_verification_completed`. Human verification is required for every run. The Prolific ID is captured from the incoming link in server memory and included in that event; it is not copied into the signed cookie.
-- Events receive server timestamps when actions occur, stay in server memory during the study, and are batch-written transactionally when feedback is submitted. The completion handoff records final timing afterward. A process restart before feedback still loses the active in-memory study, matching current behavior.
+- Events receive server UTC timestamps when actions occur. Normal studies stay in memory until feedback persistence; terminated pairs are committed at detection. The completion handoff records final timing afterward. A process restart before feedback or before termination detection still loses the active in-memory study; database records cannot restore active rooms.
 - `room_paired` records both stable participant IDs, their assigned roles, the assigned `condition`, `room_id`, and generated `room_code`. `dialogue_started` records `started_at`, `dialogue_number`, and the claim, city ID, truth status, and interviewee participant ID. `message_sent` records the stable actor ID, role, message text, dialogue number, and turn number. `question_type_assigned` records the category and its target message `event_id`; `question_heat_rated` records the interviewee's 1–5 rating against that question. The interviewer cannot send another question, and cannot submit the dialogue judgement, until the rating is recorded. `dialogue_completed` and `judgement_submitted` carry intervals needed for their duration columns; `page_visit` intervals produce participant page-duration totals.
 - The metadata table stores the run ID, creation time, schema and protocol versions, application revision, and an immutable configuration snapshot. The snapshot includes the ordered city candidate IDs, display names, countries, and source path from `config/city_candidates.json`; the allocation method and condition names; and the source path and full text of every condition/role instruction variant. It also records dialogue/question counts, screening version and allowed question types, but never secrets or participant-level assignments.
 - The canonical `export-study` command derives participant and room CSV/JSON files from `raw_<run_id>`, not the legacy tables. The room-wide export remains one row per dialogue, with columns such as `interviewer_message_5`, `question_type_interviewer_message_5`, `question_heat_interviewer_message_5`, and `interviewee_message_5`; `dialogue_number` identifies which dialogue that row represents. Older runs without `question_heat_rated` events export an empty rating cell. Output headers use lowercase `snake_case`, including `prolific_id`, `interviewee_participant_id`, and `judgement`. The separate `export-study-tables` command writes the raw and metadata database tables directly as CSV and JSON.
-- Initialize a new run with `flask --app server init-study-run --run-id test --config config/study_test.json --protocol-version dialogue_v3`. The command validates the run ID, creates `raw_test` and `metadata_test`, and stores the immutable configuration snapshot, including the actual city list. Repeating it with matching configuration is safe; it refuses changed metadata or partial schemas. The explicit `--replace-existing` option deletes and recreates both tables, including all raw events; the development deployment uses this reset and must not be used once research data needs to be retained. Runs using `dialogue_v1` remain unchanged and export without heat ratings. The `dialogue_v3` label documents the report-event contract for new runs; it is not an enforced runtime feature flag. Existing run metadata is not rewritten, and exports use explicit events rather than the protocol label.
+- Initialize a **new run ID** with `flask --app server init-study-run --run-id test --config config/study_test.json --protocol-version dialogue_v4`. It creates all three run tables and the immutable effective configuration snapshot. Repeating matching configuration is safe; changed configuration/protocol/schema versions and partial initialization are refused. Only after matching existing metadata and validating the raw schema may it add a missing unfinished sibling to a two-table run. An orphan unfinished table without both original tables is a partial run and is refused, not adopted. `RAW_TABLE_SCHEMA_VERSION` remains **1**: the sibling uses identical columns, types, nullability, event-ID primary key and table-specific `study_run_id` default, rather than altering the original table. `dialogue_v4` documents the timeout/termination event contract for new runs; protocol labels are not runtime feature flags. Earlier runs remain readable and are not relabeled. The explicit `--replace-existing` option **deletes and recreates all three tables and all their events**; development resets only, never retained research data. The development deployment still invokes this destructive reset and must not be used for retained collection data.
 - Exports are written directly under `/var/lib/study2/exports/`, with a run ID and timestamp in each filename. The live SQLite database is `/var/lib/study2/study2.sqlite`; table names are inside that database file.
 
 ### Dialogue inappropriate-content reports (`dialogue_v3`)
@@ -265,9 +265,10 @@ participant-identifying information. Identity, role, dialogue and time come from
 validated server state, not browser claims. Report status is private research data;
 the partner does not receive it, and it does not change feedback, truth disclosure,
 turn order, or condition behavior. The event stays in the existing in-memory
-`raw_events` buffer until normal feedback persistence. An accepted click is not an
-immediate durable write; restarting before persistence can lose it. No enhanced
-durability or top-level raw-table schema change is introduced.
+`raw_events` buffer until normal feedback persistence or, under `dialogue_v4`,
+termination persistence to the separate unfinished table. An accepted report click
+alone is not an immediate durable write; restarting before persistence can lose it.
+The report contract introduces no top-level raw-table schema change.
 
 Each dialogue object in room JSON (including combined and per-room JSON exports) and
 each room CSV row adds `interviewer_report_inappropriate` and
@@ -279,8 +280,106 @@ participant identity from `room_paired`; a supplied role label alone is insuffic
 Without a matching boolean event, JSON contains `null` and CSV a blank cell, never
 an inferred `false`. This includes legacy runs without report events and incomplete
 sessions; a recorded `true` can still be exported for an uncontinued dialogue if its
-buffer was persisted through normal feedback. Raw/metadata table exports keep their
+buffer was persisted through normal feedback or unfinished termination. Raw/metadata table exports keep their
 existing columns and retain report values inside `event_data`.
+
+### Message inactivity and unfinished pairs (`dialogue_v4`)
+
+Effective settings come from `message_timeouts` in [config/study_test.json](config/study_test.json):
+
+| Setting | Default seconds | Server behavior |
+| --- | --- | --- |
+| `message_seconds` | 30 | Time to send on the participant's actionable writing turn. |
+| `confirmation_seconds` | 10 | Time to answer the presence prompt after the writing deadline. |
+| `extension_seconds` | 20 | Extra writing time from the first accepted Yes. |
+
+Each value must be a finite numeric **whole number of seconds from 1 to 86400**;
+integral JSON numbers such as `30.0` are normalized to integers. Booleans, null,
+strings, fractions, zero, negatives, non-finite numbers, unknown keys and non-object
+settings fail configuration loading. Omitted keys (or the omitted object in older
+config files) acquire defaults in the effective configuration and **new** metadata
+snapshots; existing saved metadata is never rewritten. These settings are used by
+the server loader at startup, with no additional environment settings. The snapshot
+also retains the source path and full source text of
+[app/templates/unfinished_study_ended.html](app/templates/unfinished_study_ended.html),
+alongside the existing participant materials and unchanged role-instruction sources.
+
+Only actionable message-writing turns count. Partner waiting, question categories,
+heat ratings, and judgements do not count as writing time. Refresh/polling do not
+reset deadlines. The server's monotonic clock enforces deadlines, advancing from
+the original deadline even if polling is late; persisted action times are server UTC.
+Yes grants one extension; No, an unanswered prompt, or an expired extension ends the
+pair. Browser typing/drafts are not recorded by this change; accepted `message_sent`
+events still contain their normal message text. Conditions share the same behavior.
+
+The added events use existing top-level columns: `participant_id` (stable server ID
+of the actor/status owner), `room_id` and `room_code` (server room identity),
+`dialogue_number` and `turn_number` (integers locating the writing turn), and
+`occurred_at` (server UTC timestamp). They have opaque unique `event_id` values;
+`study_run_id` comes from the chosen table default. Interval columns are null.
+
+| Event | When recorded | `event_data` fields and types |
+| --- | --- | --- |
+| `message_timeout_prompted` | Server observes the writing deadline and enters confirmation. | `role`: `interviewer` or `interviewee`; `turn_id`: opaque string identifying this writing turn. |
+| `message_presence_confirmed` | Server accepts the writing participant's response before the confirmation deadline. | `role`, `turn_id`: as above; `present`: boolean (`true` for Yes, `false` for No). |
+| `study_terminated` | Once for **each** participant when the pair is terminated. | `departure_status`: `left` for the writing participant, `partner_left` for the other; `reason`: `declined`, `confirmation_timeout`, or `extension_timeout`; `departed_participant_id`: stable server ID of the departing writer; `role`: status owner's server-assigned role. |
+
+These events contain no message draft or new external identifier. A successful pair
+can legitimately have prompt and Yes events in its normal raw table. A termination
+instead writes both participants' accumulated participant and room buffers together,
+atomically, to `unfinished_<run_id>` without writing them into the normal raw table.
+The background sweeper detects timeouts even when both browser tabs are closed.
+Persistence failures remain retryable and do not discard buffers; a restart before
+detection or a successful commit can still lose active data. Already committed rows
+survive restart, but later navigation still depends on the in-memory session/room.
+
+Unfinished writes are strictly append-only: retries skip existing `event_id` values,
+never update them. Only closed page-interval snapshots are submitted; later exit,
+debriefing and handoff events append to this same table. This does **not** change the
+normal raw writer's existing interval-closure behavior. The remaining participant
+gets an explanation, debriefing, then the regular Prolific route. Their
+`study_completed` event retains the normal payload `handoff_initiated: true`
+(boolean) and server study start/end/duration interval; it means handoff was initiated,
+not that ten dialogues finished or payment occurred. The departing participant sees
+the separate non-compensation message. These are recorded departure/routing statuses,
+**not automated payment or compensation eligibility decisions**; payment is administered
+externally. No `compensation_eligible` field is derived.
+
+Participant CSV and JSON add three nullable fields from that participant's explicit
+`study_terminated` event: `departure_status` (string), `termination_reason` (string,
+copied from `reason`), and `departed_participant_id` (stable server ID string).
+Older runs and participants without termination events export blank CSV cells / JSON
+`null`, never inferred outcomes. Each affected dialogue JSON adds `terminations`,
+an array containing each participant's `participant_id`, `occurred_at`, and the four
+termination payload fields; unaffected dialogues have an empty array. Unfinished
+room exports include started but incomplete dialogues; missing messages, ratings,
+judgements and durations remain blank/null, not invented completion outcomes.
+
+Both export commands accept **`--unfinished`**:
+
+- `flask --app server export-study-tables --run-id test --unfinished --output /var/lib/study2/exports/unfinished-tables`
+	selects only `unfinished_test` plus shared `metadata_test`, writing those table
+	names as CSV/JSON. Without the flag it still selects `raw_test` and metadata only.
+- `flask --app server export-study --run-id test --unfinished --output /var/lib/study2/exports`
+	reconstructs the same participant/room format from unfinished events only. Names
+	start with `unfinished_participants_`, `unfinished_rooms_`, `unfinished_complete_`,
+	and `unfinished_room_`, followed by the normal run/room IDs and timestamp, so normal
+	exports are not overwritten or mixed. Existing normal export names are unchanged.
+
+A missing selected event table produces a clear error, never a fallback to the other
+store. Commands report counts, not event contents. Both modes retain private directory
+and file permissions (0700/0600) and refuse output inside the public static directory.
+The Python helpers `export_run_tables`, `export_raw_study`, and `_read_events` accept
+the optional keyword `unfinished=True`; their defaults preserve normal behavior.
+`persist_unfinished_raw_events(engine, run_id, events)` returns the number of new
+rows committed in its atomic batch, returning zero for a duplicate-only retry.
+
+#### New runs only
+
+Start a fresh run ID with `dialogue_v4` for this protocol. Existing runs are not
+migrated: `init-study-run` refuses partial table sets and changed immutable metadata,
+leaving existing data untouched. Older runs remain exportable through the normal
+export commands. New runs create all three tables together.
 
 ### Future configurability roadmap
 
@@ -415,12 +514,12 @@ Use this runbook for routine collection/export operations.
 1. Initialize run tables (once per run ID).
 
 ```sh
-ssh root@157.90.127.76 "cd /var/www/study2 && sudo -u www-data env TURNSTILE_ENABLED=true STUDY_RUN_ID=test STUDY_DATABASE_URL=sqlite:////var/lib/study2/study2.sqlite .venv/bin/flask --app server init-study-run --run-id test --config config/study_test.json --protocol-version dialogue_v3"
+ssh root@157.90.127.76 "cd /var/www/study2 && sudo -u www-data env TURNSTILE_ENABLED=true STUDY_RUN_ID=test STUDY_DATABASE_URL=sqlite:////var/lib/study2/study2.sqlite .venv/bin/flask --app server init-study-run --run-id test --config config/study_test.json --protocol-version dialogue_v4"
 ```
 
 2. Verify run tables exist.
 
-The `init-study-run` command in step 1 reports whether both run tables were initialized
+The `init-study-run` command in step 1 reports whether all three run tables were initialized
 or already matched their saved configuration. It refuses to modify partial or mismatched
 run metadata.
 
@@ -461,8 +560,8 @@ After later edits to the environment file, restart the service. The unit labels 
 unit sets `STUDY_CONFIG_PATH` to `/var/www/study2/config/study_test.json`; this is the
 same file passed to `init-study-run` so runtime behavior matches the metadata snapshot.
 The deployment script creates the shared database and exports directories and initializes
-`raw_test` and `metadata_test` for the `test` run. This is a development reset: every
-deployment deletes and recreates both tables, including all raw events, then writes a
+`raw_test`, `unfinished_test` and `metadata_test` for the `test` run. This is a development reset: every
+deployment deletes and recreates all three tables, including all finished and unfinished events, then writes a
 fresh metadata snapshot from the current configuration. Do not use this deployment
 behavior once research data must be retained; production collection should initialize
 a fresh run ID instead. This deployment also removes the old

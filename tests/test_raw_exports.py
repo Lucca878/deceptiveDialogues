@@ -13,7 +13,7 @@ from sqlalchemy import MetaData, Table, create_engine, select
 import server
 from app.database import db
 from app.raw_exports import PARTICIPANT_COLUMNS, ROOM_COLUMNS, export_raw_study, export_run_tables
-from app.run_tables import initialize_study_run, insert_raw_events
+from app.run_tables import initialize_study_run, insert_raw_events, persist_unfinished_raw_events
 from city_candidates import CANDIDATE_CITIES
 
 
@@ -163,6 +163,9 @@ class RawEventExportTests(unittest.TestCase):
         self.assertEqual(interviewer_row["screening_liverpool_visited"], "yes")
         self.assertEqual(interviewer_row["screening_liverpool_familiarity"], "4")
         self.assertEqual(interviewer_row["dialogue_duration_seconds"], "400.0")
+        for field in ("departure_status", "termination_reason", "departed_participant_id"):
+            self.assertEqual(interviewer_row[field], "")
+            self.assertEqual(interviewee_row[field], "")
 
         with room_csv.open(encoding="utf-8-sig", newline="") as source:
             reader = csv.DictReader(source)
@@ -201,6 +204,7 @@ class RawEventExportTests(unittest.TestCase):
         self.assertIsNone(room_json["room"]["dialogues"][0]["turns"][0]["question_heat_interviewer_message"])
         self.assertIsNone(room_json["room"]["dialogues"][0]["interviewer_report_inappropriate"])
         self.assertIsNone(room_json["room"]["dialogues"][0]["interviewee_report_inappropriate"])
+        self.assertEqual(room_json["room"]["dialogues"][0]["terminations"], [])
 
     def _report_event(self, role, value, dialogue_number=1, **overrides):
         return {
@@ -465,6 +469,7 @@ class RawEventExportTests(unittest.TestCase):
             with engine.begin() as connection:
                 connection.exec_driver_sql("DROP TABLE IF EXISTS raw_test")
                 connection.exec_driver_sql("DROP TABLE IF EXISTS metadata_test")
+                connection.exec_driver_sql("DROP TABLE IF EXISTS unfinished_test")
             initialize_study_run(engine, "test", {"human_verification_required": True}, "dialogue_v2")
             with engine.begin() as connection:
                 insert_raw_events(connection, "test", [{
@@ -501,6 +506,96 @@ class RawEventExportTests(unittest.TestCase):
         with server.app.app_context(), db.engine.begin() as connection:
             connection.exec_driver_sql("DROP TABLE IF EXISTS raw_test")
             connection.exec_driver_sql("DROP TABLE IF EXISTS metadata_test")
+            connection.exec_driver_sql("DROP TABLE IF EXISTS unfinished_test")
+
+    def unfinished_events(self):
+        # Preserve a partial dialogue and the full pair's preceding lifecycle, not finished feedback.
+        excluded = {"feedback_submitted", "study_completed", "dialogue_completed", "judgement_submitted", "dialogue_continued"}
+        events = [event for event in self.events if event["event_type"] not in excluded]
+        for role, status in (("interviewer", "left"), ("interviewee", "partner_left")):
+            events.append({
+                "event_id": f"terminated-{role}", "event_type": "study_terminated",
+                "participant_id": f"participant-{role}", "room_id": "opaque-room-id", "room_code": "ROOM01",
+                "dialogue_number": 1, "turn_number": 2, "occurred_at": "2026-01-01T10:07:00.000+00:00",
+                "event_data": {"departure_status": status, "reason": "confirmation_timeout",
+                               "departed_participant_id": "participant-interviewer", "role": role},
+            })
+        persist_unfinished_raw_events(self.engine, "test", events)
+        return events
+
+    def test_unfinished_derived_exports_use_distinct_prefixes_and_explicit_departure_outcomes(self):
+        self.unfinished_events()
+        started = next(event for event in self.events if event["event_type"] == "dialogue_started")
+        persist_unfinished_raw_events(self.engine, "test", [{**started, "event_id": "second-start", "dialogue_number": 2}])
+        with tempfile.TemporaryDirectory() as directory, server.app.app_context():
+            output = Path(directory)
+            normal_counts = export_raw_study(output, "test", self.engine)
+            normal_files = {path.name: path.read_bytes() for path in output.iterdir()}
+            counts = export_raw_study(output, "test", self.engine, unfinished=True)
+            self.assertEqual(normal_counts, {"participants": 2, "rooms": 1, "dialogues": 1})
+            self.assertEqual(counts, {"participants": 2, "rooms": 1, "dialogues": 2})
+            self.assertEqual({name: (output / name).read_bytes() for name in normal_files}, normal_files)
+            unfinished_files = [path for path in output.iterdir() if path.name not in normal_files]
+            self.assertTrue(unfinished_files)
+            self.assertTrue(all(path.name.startswith("unfinished_") for path in unfinished_files))
+            self.assertTrue(all(stat.S_IMODE(path.stat().st_mode) == 0o600 for path in unfinished_files))
+            with next(output.glob("unfinished_participants_test_*.csv")).open(encoding="utf-8-sig", newline="") as source:
+                participants = list(csv.DictReader(source))
+            by_role = {row["role"]: row for row in participants}
+            self.assertEqual(by_role["interviewer"]["departure_status"], "left")
+            self.assertEqual(by_role["interviewee"]["departure_status"], "partner_left")
+            for row in participants:
+                self.assertEqual(row["termination_reason"], "confirmation_timeout")
+                self.assertEqual(row["departed_participant_id"], "participant-interviewer")
+                self.assertEqual(row["study_completed_at"], "")
+            complete = json.loads(next(output.glob("unfinished_complete_test_*.json")).read_text())
+            dialogues = {item["dialogue_number"]: item for item in complete["rooms"][0]["dialogues"]}
+            self.assertEqual(len(dialogues[1]["terminations"]), 2)
+            self.assertEqual({item["departure_status"] for item in dialogues[1]["terminations"]}, {"left", "partner_left"})
+            self.assertEqual(dialogues[2]["terminations"], [])
+            self.assertIsNone(dialogues[1]["judgement"])
+            for role in ("interviewer", "interviewee"):
+                self.assertIsNone(dialogues[1][f"{role}_report_inappropriate"])
+
+    def test_unfinished_table_exports_keep_metadata_identical_and_do_not_mix_stores(self):
+        events = self.unfinished_events()
+        with tempfile.TemporaryDirectory() as directory, server.app.app_context():
+            normal = Path(directory) / "normal"
+            unfinished = Path(directory) / "unfinished"
+            export_run_tables(normal, "test", self.engine)
+            counts = export_run_tables(unfinished, "test", self.engine, unfinished=True)
+            self.assertEqual(counts, {"raw_events": len(events), "metadata_records": 1})
+            self.assertEqual({path.name for path in unfinished.iterdir()}, {
+                "unfinished_test.csv", "unfinished_test.json", "metadata_test.csv", "metadata_test.json",
+            })
+            for suffix in ("csv", "json"):
+                self.assertEqual((normal / f"metadata_test.{suffix}").read_bytes(), (unfinished / f"metadata_test.{suffix}").read_bytes())
+            records = json.loads((unfinished / "unfinished_test.json").read_text())
+            self.assertEqual({row["event_id"] for row in records}, {event["event_id"] for event in events})
+            self.assertFalse(any(row["event_type"] == "study_completed" for row in records))
+            normal_records = json.loads((normal / "raw_test.json").read_text())
+            self.assertFalse(any(row["event_type"] == "study_terminated" for row in normal_records))
+            self.assertTrue(all(stat.S_IMODE(path.stat().st_mode) == 0o600 for path in unfinished.iterdir()))
+            for exporter in (export_run_tables, export_raw_study):
+                with self.subTest(exporter=exporter.__name__), self.assertRaises(Exception):
+                    exporter(Path(server.app.static_folder), "test", self.engine, unfinished=True)
+
+    def test_unfinished_cli_switch_selects_sibling_for_both_export_commands(self):
+        self.unfinished_events()
+        with tempfile.TemporaryDirectory() as directory, server.app.app_context(), patch.dict(db.engines, {None: self.engine}):
+            runner = server.app.test_cli_runner()
+            for command in ("export-study", "export-study-tables"):
+                with self.subTest(command=command):
+                    output = Path(directory) / command
+                    result = runner.invoke(args=[command, "--run-id", "test", "--output", str(output), "--unfinished"])
+                    self.assertEqual(result.exit_code, 0, result.output)
+                    self.assertIn("unfinished", result.output)
+                    self.assertFalse((output / "raw_test.json").exists())
+                    if command == "export-study":
+                        self.assertTrue(list(output.glob("unfinished_participants_test_*.csv")))
+                    else:
+                        self.assertTrue((output / "unfinished_test.json").is_file())
+                        self.assertTrue((output / "metadata_test.json").is_file())
 
 
 if __name__ == "__main__":
