@@ -1,4 +1,4 @@
-.github/agents/
+.github
 
 # Local Python environment and bytecode
 .venv/

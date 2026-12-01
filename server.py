@@ -1427,6 +1427,11 @@ def send_room_message(code): # Handles sending a message to a specific room by a
             and room["current_claim"].get("pending_question_type_message_id") is not None
         ):
             return jsonify(error="Categorize the previous question before sending another one."), 403
+        if (
+            role == "interviewer"
+            and room["current_claim"].get("pending_question_heat_event_id") is not None
+        ):
+            return jsonify(error="Wait for the current turn to finish before sending another question."), 403
         # Reject this request unless role matches the room's next allowed speaker.
         if role != room["next_speaker"]:
             return jsonify(error="It is not your turn to speak."), 403
@@ -1440,6 +1445,18 @@ def send_room_message(code): # Handles sending a message to a specific room by a
                 return jsonify(error="Interviewee messages cannot have a question type."), 400
         # Assign the message's one-based turn number from the authoritative server-side question counter.
         turn_number = room["current_claim"]["interviewer_question_count"] + 1 if role == "interviewer" else room["current_claim"]["interviewer_question_count"]
+        answered_question = None
+        if role == "interviewee":
+            # Bind the later rating to this turn's interviewer question, not to client-supplied ids.
+            opening_message_id = room["current_claim"]["opening_message_id"]
+            answered_question = next((
+                item for item in reversed(room["messages"])
+                if item["id"] >= opening_message_id
+                and item["role"] == "interviewer"
+                and item["turn_number"] == turn_number
+            ), None)
+            if answered_question is None or not isinstance(answered_question.get("raw_event_id"), str):
+                return jsonify(error="The current question could not be matched to your answer."), 409
         participant_id = room["participant_ids"][room_participant_id]
         message_timestamp = _utc_timestamp()
         raw_event_id = token_hex(16)
@@ -1456,6 +1473,9 @@ def send_room_message(code): # Handles sending a message to a specific room by a
             # Track category separately while immediately giving the interviewee the next turn.
             room["current_claim"]["pending_question_type_message_id"] = message["id"]
         room["messages"].append(message)
+        if role == "interviewee" and answered_question is not None:
+            # Require the interviewee's rating after their answer and before the next question or judgement.
+            room["current_claim"]["pending_question_heat_event_id"] = answered_question["raw_event_id"]
         # Buffer message content with the stable identity and server-derived dialogue/turn coordinates.
         room["raw_events"].append({
             "event_id": raw_event_id,
@@ -1571,6 +1591,83 @@ def set_question_type(code):
     return jsonify(ok=True), 200
 
 
+@app.post("/api/rooms/<code>/question-heat")
+@consent_required
+@screening_required
+@instructions_required
+def set_question_heat(code):
+    # Accept a rating only for the interviewer question awaiting this interviewee's response.
+    data = request.get_json(silent=True) or {}
+    room_participant_id = _get_room_participant_id(data)
+    heat_rating = data.get("heat_rating") if isinstance(data, dict) else None
+    dialogue_number = data.get("dialogue_number") if isinstance(data, dict) else None
+    turn_number = data.get("turn_number") if isinstance(data, dict) else None
+    if room_participant_id is None:
+        return jsonify(error="A room participant ID is required."), 400
+    if isinstance(heat_rating, bool) or not isinstance(heat_rating, int) or not 1 <= heat_rating <= 5:
+        return jsonify(error="Choose a question rating from 1 to 5."), 400
+    if isinstance(dialogue_number, bool) or not isinstance(dialogue_number, int):
+        return jsonify(error="A valid dialogue number is required."), 400
+    if isinstance(turn_number, bool) or not isinstance(turn_number, int):
+        return jsonify(error="A valid question number is required."), 400
+
+    with rooms_lock:
+        # Bind the submission to the interviewee assigned to this active room.
+        room, room_participant_id = _bound_room(code, room_participant_id)
+        if room is None or not _chat_ready(room):
+            return jsonify(error="Both participants must be ready in your assigned room."), 403
+        if room["participants"].get(room_participant_id) != "interviewee":
+            return jsonify(error="Only the interviewee can rate a question."), 403
+        participant_id = room["participant_ids"][room_participant_id]
+        existing_rating = next((
+            event for event in room.get("raw_events", [])
+            if event["event_type"] == "question_heat_rated"
+            and event["participant_id"] == participant_id
+            and event["dialogue_number"] == dialogue_number
+            and event["turn_number"] == turn_number
+        ), None)
+        if existing_rating is not None:
+            # A retry after a lost response is idempotent only when it repeats the saved value.
+            if existing_rating["event_data"].get("heat_rating") == heat_rating:
+                return jsonify(ok=True), 200
+            return jsonify(error="That question already has a different rating."), 409
+        if room["current_claim"] is None:
+            return jsonify(error="There is no active question to rate."), 403
+        if dialogue_number != room["current_claim"]["dialogue_id"]:
+            return jsonify(error="That rating belongs to a different dialogue."), 409
+
+        # The pending target is server-owned; the submitted turn number only rejects stale retries.
+        target_event_id = room["current_claim"].get("pending_question_heat_event_id")
+        if target_event_id is None:
+            return jsonify(error="There is no answered question waiting for a rating."), 403
+        target_message = next((
+            message for message in room["messages"]
+            if message.get("raw_event_id") == target_event_id
+            and message.get("role") == "interviewer"
+        ), None)
+        if target_message is None:
+            return jsonify(error="The question waiting for a rating could not be found."), 409
+        if turn_number != target_message["turn_number"]:
+            return jsonify(error="That rating belongs to a different question."), 409
+
+        rated_at = _utc_timestamp()
+        room["raw_events"].append({
+            "event_id": token_hex(16),
+            "participant_id": participant_id,
+            "room_id": room["archive_id"],
+            "room_code": code.upper(),
+            "event_type": "question_heat_rated",
+            "dialogue_number": room["current_claim"]["dialogue_id"],
+            "turn_number": target_message["turn_number"],
+            "occurred_at": rated_at,
+            "event_data": {"target_event_id": target_event_id, "heat_rating": heat_rating},
+        })
+        # Clearing the server-side target makes retries unable to create duplicate rating events.
+        del room["current_claim"]["pending_question_heat_event_id"]
+
+    return jsonify(ok=True), 201
+
+
 # POST endpoint for the interviewer to submit a true/false judgement and 0–100 confidence after all ten answers; derive the role and active dialogue ID from the bound room, then store the judgement on its current_claim.
 @app.post("/api/rooms/<code>/judgement") # Endpoint for the interviewer to submit a true/false judgement and confidence after all ten answers
 @consent_required
@@ -1594,6 +1691,8 @@ def submit_judgement(code):
             return jsonify(error="All ten questions must be asked before submitting a judgement."), 403
         if room["current_claim"].get("pending_question_type_message_id") is not None:
             return jsonify(error="Categorize the final question before submitting a judgement."), 403
+        if room["current_claim"].get("pending_question_heat_event_id") is not None:
+            return jsonify(error="This action is not available yet."), 403
 
         judgement = data.get("judgement")
         confidence = data.get("confidence")
@@ -1748,6 +1847,11 @@ def set_typing(code):
             and room["current_claim"].get("pending_question_type_message_id") is not None
         ):
             return jsonify(error="Categorize the previous question before typing another one."), 403
+        if (
+            room["participants"][room_participant_id] == "interviewer"
+            and room["current_claim"].get("pending_question_heat_event_id") is not None
+        ):
+            return jsonify(error="Wait for the current turn to finish before typing another question."), 403
 
         room["typing"][room_participant_id] = monotonic() # Update this room participant's typing time.
     return jsonify(status="ok") # Return a success status after setting the typing indicator
@@ -1791,6 +1895,17 @@ def get_room_messages(code):
         question_type_pending = bool(
             current_claim and current_claim.get("pending_question_type_message_id") is not None
         )
+        question_heat_pending = bool(
+            current_claim and current_claim.get("pending_question_heat_event_id") is not None
+        )
+        interviewee_question_heat_turn_number = None
+        if question_heat_pending and room["participants"][room_participant_id] == "interviewee":
+            pending_question = next((
+                message for message in room["messages"]
+                if message.get("raw_event_id") == current_claim.get("pending_question_heat_event_id")
+            ), None)
+            if pending_question is not None:
+                interviewee_question_heat_turn_number = pending_question["turn_number"]
         if question_turns_ended:
             question_number = 10
         elif question_type_pending:
@@ -1810,14 +1925,19 @@ def get_room_messages(code):
         dialogue_number = current_claim["dialogue_id"] if current_claim else None
         # This response is bound to the requester; it exposes no city answer or claim truth.
         can_send = room["next_speaker"] == room["participants"][room_participant_id]
-        if (
-            room["participants"][room_participant_id] == "interviewer"
-            and question_type_pending
+        if room["participants"][room_participant_id] == "interviewer" and (
+            question_type_pending or question_heat_pending
         ):
             can_send = False
         # Only the interviewer needs to know why the turn is paused; the category itself stays private.
         interviewer_question_type_pending = (
             question_type_pending and room["participants"][room_participant_id] == "interviewer"
+        )
+        interviewer_judgement_available = (
+            room["participants"][room_participant_id] == "interviewer"
+            and question_turns_ended
+            and not question_type_pending
+            and not question_heat_pending
         )
 
     response_data = dict(
@@ -1834,4 +1954,11 @@ def get_room_messages(code):
     if interviewer_question_type_pending:
         # Keep category-workflow state out of the interviewee's response.
         response_data["question_type_pending"] = True
+    if room["participants"][room_participant_id] == "interviewer":
+        # Show judgement controls only when the server accepts the next protocol step.
+        response_data["judgement_available"] = interviewer_judgement_available
+    if interviewee_question_heat_turn_number is not None:
+        # Only the interviewee receives the rating prompt and its server-selected question number.
+        response_data["question_heat_pending"] = True
+        response_data["question_heat_turn_number"] = interviewee_question_heat_turn_number
     return jsonify(response_data)

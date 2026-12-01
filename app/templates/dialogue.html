@@ -71,6 +71,23 @@
       </p>
 
       <form class="chat-composer" id="chat-form">
+        {% if role == 'interviewee' %}
+        <!-- Ask for the rating after the answer, while the interviewee waits for the next question. -->
+        <fieldset class="question-heat-step" id="question-heat-step" aria-describedby="question-heat-help question-heat-scale-help" hidden disabled>
+          <legend class="judgement-instruction">While you wait, how hot did that question feel?</legend>
+          <p class="question-heat-help" id="question-heat-help">A hot question felt like it might expose you.</p>
+          <div class="question-heat-options">
+            {% for i in range(1, 6) %}
+            <label class="question-heat-option" for="question-heat-{{ i }}">
+              <input id="question-heat-{{ i }}" type="radio" name="question_heat" value="{{ i }}" required>
+              <span>{{ i }}</span>
+            </label>
+            {% endfor %}
+          </div>
+          <div class="question-heat-endpoints" id="question-heat-scale-help"><span>1 · Very cold</span><span>5 · Very hot</span></div>
+          <p class="field-error" id="question-heat-error" role="alert" hidden></p>
+        </fieldset>
+        {% endif %}
         {% if role == 'interviewer' %}
         <!-- Show the category prompt after Send while the server holds the interviewee's turn. -->
         <div class="judgement-step question-type-step" id="question-type-step" hidden>

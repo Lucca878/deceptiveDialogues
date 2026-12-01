@@ -66,6 +66,13 @@ const roomCode = sessionStorage.getItem("chat-room-code"); // Active chat room c
 const roomParticipantId = sessionStorage.getItem("room-participant-id"); // Temporary identifier bound to this room membership.
 const questionTypeStep = document.querySelector<HTMLDivElement>("#question-type-step"); // Second composer stage shown after Send is selected
 const questionTypeSelect = document.querySelector<HTMLSelectElement>("#question-type"); // Interviewer-only question category selector
+const questionHeatStep = role === "interviewee"
+  ? document.querySelector<HTMLFieldSetElement>("#question-heat-step")
+  : null; // Interviewee-only rating stage shown after each answer.
+const questionHeatRadios = document.querySelectorAll<HTMLInputElement>('input[name="question_heat"]');
+const questionHeatError = role === "interviewee"
+  ? document.querySelector<HTMLParagraphElement>("#question-heat-error")
+  : null; // Participant-safe feedback when a rating request is rejected.
 if (
   (role !== "interviewer" && role !== "interviewee") ||
   !roomCode ||
@@ -82,6 +89,9 @@ if (
   // Track the server's can_send value and use it to enable/disable both composer controls.
   let canSend = false; // Flag indicating whether the server allows this participant to send messages
   let selectingQuestionType = false; // Tracks whether the sent interviewer question still needs a category.
+  let selectingQuestionHeat = false; // Tracks whether the interviewee must rate the question they just answered.
+  let questionHeatDialogueNumber: number | null = null; // Server-reported dialogue used to reject stale rating retries.
+  let questionHeatTurnNumber: number | null = null; // Server-reported turn used to reject stale rating retries.
   let messageRequestPending = false; // Prevents duplicate message submissions while the server is processing one.
   const renderedMessageIds = new Set<number>(); // Set of message IDs that have already been rendered to avoid duplicates
   const mazeSize = 9; // Increase the optional client-only maze to make routes less predictable.
@@ -287,6 +297,9 @@ if (
         partner_typing?: boolean;
         can_send?: boolean;
         question_type_pending?: boolean;
+        question_heat_pending?: boolean;
+        question_heat_turn_number?: number;
+        judgement_available?: boolean;
         question_number?: number;
         question_turns_ended?: boolean;
         dialogue_complete?: boolean;
@@ -298,7 +311,14 @@ if (
       if (!response.ok) throw new Error(data.error ?? "Could not load messages."); // Throw an error if the response is not OK
       const countdownActive = typeof data.seconds_remaining === "number";
       const questionTypePending = role === "interviewer" && data.question_type_pending === true;
-      const intervieweeWaiting = role === "interviewee" && data.question_turns_ended === true;
+      const questionHeatPending = role === "interviewee" && data.question_heat_pending === true;
+      questionHeatDialogueNumber = Number.isInteger(data.dialogue_number)
+        ? data.dialogue_number!
+        : null;
+      questionHeatTurnNumber = Number.isInteger(data.question_heat_turn_number)
+        ? data.question_heat_turn_number!
+        : null;
+      const intervieweeWaiting = role === "interviewee" && data.question_turns_ended === true && !questionHeatPending;
       const showTransitionPanel = countdownActive || intervieweeWaiting;
       transitionPanel.hidden = !showTransitionPanel;
       transitionPanel.classList.toggle("transition-panel--countdown", countdownActive);
@@ -334,6 +354,19 @@ if (
         // Hide the category step once the server confirms the gate has been cleared.
         setQuestionTypeStep(false);
       }
+      if (questionHeatPending && !selectingQuestionHeat) {
+        // Restore the rating step if the interviewee reloads while a question is awaiting a rating.
+        setQuestionHeatStep(true);
+        questionHeatRadios[0]?.focus();
+      } else if (!questionHeatPending && selectingQuestionHeat && !messageRequestPending) {
+        // Hide the rating stage once the server confirms the rating was accepted.
+        setQuestionHeatStep(false);
+        questionHeatRadios.forEach((radio) => { radio.checked = false; });
+        if (questionHeatError) {
+          questionHeatError.textContent = "";
+          questionHeatError.hidden = true;
+        }
+      }
       if (Number.isInteger(data.dialogue_number) && data.dialogue_number! >= 1 && data.dialogue_number! <= 10) {
         const dialogueNumber = data.dialogue_number!;
         dialogueCounter.textContent = `Dialogue ${dialogueNumber} of 10`;
@@ -351,9 +384,9 @@ if (
         questionProgressFill.style.width = `${questionNumber * 10}%`;
         if (data.question_turns_ended) {
           // Keep the category selector visible if the final answer arrives before its question is categorized.
-          form.hidden = role !== "interviewer" || !questionTypePending;
+          form.hidden = role === "interviewer" ? !questionTypePending : !questionHeatPending;
           if (judgementForm) {
-            judgementForm.hidden = countdownActive || questionTypePending;
+            judgementForm.hidden = countdownActive || data.judgement_available !== true;
           }
           questionCounter.textContent = "Questions complete";
           questionProgressNote.textContent = "Please wait for the next step.";
@@ -370,10 +403,12 @@ if (
         lastMessageId = Math.max(lastMessageId, message.id);
         renderMessage(message); // Render the new message in the chat UI
       }
-      input.disabled = selectingQuestionType || !canSend || !openingClaimReceived;
+      input.disabled = selectingQuestionType || selectingQuestionHeat || !canSend || !openingClaimReceived;
       sendButton.disabled = selectingQuestionType
         ? messageRequestPending || !questionTypePending
-        : messageRequestPending || !canSend || !openingClaimReceived;
+        : selectingQuestionHeat
+          ? messageRequestPending || !questionHeatPending || !hasQuestionHeatRating()
+          : messageRequestPending || !canSend || !openingClaimReceived;
       if (questionTypeSelect) {
         questionTypeSelect.disabled = !selectingQuestionType || messageRequestPending || !questionTypePending;
       }
@@ -398,6 +433,31 @@ if (
     questionTypeSelect.disabled = !show;
     sendButton.textContent = show ? "Submit question type" : "Send";
   }
+
+  function hasQuestionHeatRating(): boolean {
+    return Array.from(questionHeatRadios).some((radio) => radio.checked);
+  }
+
+  function setQuestionHeatStep(show: boolean): void {
+    // Replace the interviewee's message field with the required rating while they wait for the next question.
+    if (!questionHeatStep) return;
+    selectingQuestionHeat = show;
+    questionHeatStep.hidden = !show;
+    questionHeatStep.disabled = !show;
+    input.hidden = show;
+    input.disabled = show || selectingQuestionType || !canSend || !openingClaimReceived;
+    sendButton.textContent = show ? "Submit rating" : selectingQuestionType ? "Submit question type" : "Send";
+    sendButton.disabled = show
+      ? messageRequestPending || !hasQuestionHeatRating()
+      : messageRequestPending || selectingQuestionType || !canSend || !openingClaimReceived;
+  }
+
+  questionHeatRadios.forEach((radio) => {
+    radio.addEventListener("change", () => {
+      if (questionHeatError) questionHeatError.hidden = true;
+      if (selectingQuestionHeat) sendButton.disabled = messageRequestPending || !hasQuestionHeatRating();
+    });
+  });
 
   const confidenceInput = document.getElementById("judgement-confidence") as HTMLInputElement | null;
   const confidenceOutput = document.getElementById("confidence-output") as HTMLOutputElement | null;
@@ -556,6 +616,57 @@ if (
         });
       return;
     }
+    if (questionHeatStep && selectingQuestionHeat) {
+      const formData = new FormData(form);
+      const ratingValue = formData.get("question_heat");
+      if (!ratingValue || questionHeatDialogueNumber === null || questionHeatTurnNumber === null) return;
+      messageRequestPending = true;
+      questionHeatStep.disabled = true;
+      sendButton.disabled = true;
+      if (questionHeatError) questionHeatError.hidden = true;
+      void fetch(`/api/rooms/${encodeURIComponent(activeRoomCode)}/question-heat`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          room_participant_id: activeRoomParticipantId,
+          heat_rating: Number(ratingValue),
+          dialogue_number: questionHeatDialogueNumber,
+          turn_number: questionHeatTurnNumber,
+        }),
+      })
+        .then(async (response) => {
+          const data = await response.json() as { error?: string };
+          if (!response.ok) throw new Error(data.error ?? "Could not save your rating.");
+          questionHeatRadios.forEach((radio) => { radio.checked = false; });
+          if (questionHeatError) {
+            questionHeatError.textContent = "";
+            questionHeatError.hidden = true;
+          }
+          setQuestionHeatStep(false);
+        })
+        .catch((error: unknown) => {
+          if (questionHeatError) {
+            questionHeatError.textContent = error instanceof Error ? error.message : "Could not save your rating.";
+            questionHeatError.hidden = false;
+          }
+          console.error(error instanceof Error ? error.message : "Could not save your rating.");
+        })
+        .finally(() => {
+          // Keep the rating available for retry if the server did not accept it.
+          messageRequestPending = false;
+          if (questionHeatStep) questionHeatStep.disabled = !selectingQuestionHeat;
+          input.disabled = selectingQuestionHeat || selectingQuestionType || !canSend || !openingClaimReceived;
+          sendButton.disabled = selectingQuestionHeat
+            ? !hasQuestionHeatRating()
+            : !canSend || !openingClaimReceived;
+          if (selectingQuestionHeat) {
+            questionHeatRadios[0]?.focus();
+          } else if (openingClaimReceived) {
+            input.focus();
+          }
+        });
+      return;
+    }
     const text = input.value.trim(); // Get the trimmed text from the input field
     if (!text) return; // Do nothing if the input is empty
 
@@ -599,15 +710,19 @@ if (
       .finally(() => {
         // Keep controls disabled until both the request and server turn state allow another message.
         messageRequestPending = false;
-        input.disabled = selectingQuestionType || !canSend || !openingClaimReceived;
+        input.disabled = selectingQuestionType || selectingQuestionHeat || !canSend || !openingClaimReceived;
         sendButton.disabled = selectingQuestionType
           ? messageRequestPending
-          : !canSend || !openingClaimReceived;
+          : selectingQuestionHeat
+            ? messageRequestPending || !hasQuestionHeatRating()
+            : !canSend || !openingClaimReceived;
         if (questionTypeSelect) {
           questionTypeSelect.disabled = !selectingQuestionType;
         }
         if (selectingQuestionType) {
           questionTypeSelect?.focus(); // Return focus to the category control if submission failed.
+        } else if (selectingQuestionHeat) {
+          questionHeatRadios[0]?.focus(); // Move focus to the rating after the interviewee's answer is accepted.
         } else if (openingClaimReceived) {
           input.focus(); // Return focus to the message field after the composer is restored.
         }

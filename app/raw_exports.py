@@ -40,6 +40,7 @@ ROOM_COLUMNS = (
     for column in (
         f"interviewer_message_{turn_number}",
         f"question_type_interviewer_message_{turn_number}",
+        f"question_heat_interviewer_message_{turn_number}",
         f"interviewee_message_{turn_number}",
     )
 )
@@ -306,9 +307,12 @@ def _room_records(events: list[dict[str, Any]], run_id: str) -> list[dict[str, A
         interviewee = next(item["participant_id"] for item in assignments if item["role"] == "interviewee")
         dialogues = []
         question_categories = {}
+        question_heat_ratings = {}
         for event in room_events:
             if event["event_type"] == "question_type_assigned":
                 question_categories[event["event_data"]["target_event_id"]] = event["event_data"]["question_type"]
+            elif event["event_type"] == "question_heat_rated":
+                question_heat_ratings[event["event_data"]["target_event_id"]] = event["event_data"]["heat_rating"]
 
         for started in (event for event in room_events if event["event_type"] == "dialogue_started"):
             dialogue_number = started["dialogue_number"]
@@ -324,6 +328,7 @@ def _room_records(events: list[dict[str, Any]], run_id: str) -> list[dict[str, A
                 if role == "interviewer":
                     turn["interviewer_message"] = event["event_data"]["message"]
                     turn["question_type_interviewer_message"] = question_categories.get(event["event_id"])
+                    turn["question_heat_interviewer_message"] = question_heat_ratings.get(event["event_id"])
                 elif role == "interviewee":
                     turn["interviewee_message"] = event["event_data"]["message"]
             turn_rows = [turns[number] for number in sorted(turns)]
@@ -379,6 +384,7 @@ def _room_records(events: list[dict[str, Any]], run_id: str) -> list[dict[str, A
                     "role": role,
                     "message": event["event_data"]["message"],
                     "question_type": question_categories.get(event["event_id"]) if role == "interviewer" else None,
+                    "interviewee_heat_rating": question_heat_ratings.get(event["event_id"]) if role == "interviewer" else None,
                     "is_claim": False,
                     "sent_at": _timestamp(event.get("occurred_at")),
                     "dialogue_number": event["dialogue_number"],
@@ -450,12 +456,14 @@ def _room_csv_row(room: dict[str, Any], dialogue: dict[str, Any]) -> dict[str, A
         if message["role"] == "interviewer":
             turn["interviewer_message"] = message["message"]
             turn["question_type_interviewer_message"] = message.get("question_type")
+            turn["question_heat_interviewer_message"] = message.get("interviewee_heat_rating")
         elif message["role"] == "interviewee":
             turn["interviewee_message"] = message["message"]
     for turn_number in range(1, 11):
         turn = turns.get(turn_number, {})
         row[f"interviewer_message_{turn_number}"] = turn.get("interviewer_message")
         row[f"question_type_interviewer_message_{turn_number}"] = turn.get("question_type_interviewer_message")
+        row[f"question_heat_interviewer_message_{turn_number}"] = turn.get("question_heat_interviewer_message")
         row[f"interviewee_message_{turn_number}"] = turn.get("interviewee_message")
     return row
 

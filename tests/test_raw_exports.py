@@ -25,7 +25,7 @@ class RawEventExportTests(unittest.TestCase):
             self.engine,
             "test",
             {"dialogue_count": 10, "human_verification_required": True},
-            "dialogue_v1",
+            "dialogue_v2",
         )
         self.events = self._fixture_events()
         with self.engine.begin() as connection:
@@ -176,6 +176,7 @@ class RawEventExportTests(unittest.TestCase):
         self.assertEqual(dialogues[0]["judgement"], "true")
         self.assertEqual(dialogues[0]["interviewer_message_1"], "What did you do there?")
         self.assertEqual(dialogues[0]["question_type_interviewer_message_1"], "open-ended")
+        self.assertEqual(dialogues[0]["question_heat_interviewer_message_1"], "")
         self.assertEqual(dialogues[0]["interviewee_message_1"], "I visited the waterfront.")
 
         complete_json = json.loads(next(output_directory.glob("complete_test_*.json")).read_text())
@@ -195,6 +196,40 @@ class RawEventExportTests(unittest.TestCase):
             "sequence": 1,
         })
         self.assertEqual(room_json["room"]["dialogues"][0]["turns"][0]["question_type_interviewer_message"], "open-ended")
+        self.assertIsNone(room_json["room"]["dialogues"][0]["turns"][0]["question_heat_interviewer_message"])
+
+    def test_question_heat_rating_is_linked_to_its_question_in_room_exports(self):
+        with self.engine.begin() as connection:
+            insert_raw_events(connection, "test", [{
+                "event_id": "question-heat-1",
+                "participant_id": "participant-interviewee",
+                "room_id": "opaque-room-id",
+                "room_code": "ROOM01",
+                "event_type": "question_heat_rated",
+                "dialogue_number": 1,
+                "turn_number": 1,
+                "occurred_at": "2026-01-01T10:06:01.000+00:00",
+                "event_data": {"target_event_id": "question-1", "heat_rating": 4},
+            }])
+
+        output_directory = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, output_directory)
+        with server.app.app_context():
+            export_raw_study(output_directory, "test", self.engine)
+
+        room_csv = next(output_directory.glob("rooms_test_*.csv"))
+        with room_csv.open(encoding="utf-8-sig", newline="") as source:
+            row = next(csv.DictReader(source))
+        self.assertEqual(row["question_heat_interviewer_message_1"], "4")
+
+        room_json = json.loads(next(output_directory.glob("room_opaque-room-id_test_*.json")).read_text())
+        dialogue = room_json["room"]["dialogues"][0]
+        self.assertEqual(dialogue["turns"][0]["question_heat_interviewer_message"], 4)
+        question_message = next(
+            message for message in room_json["room"]["messages"]
+            if message.get("role") == "interviewer" and message.get("turn_number") == 1
+        )
+        self.assertEqual(question_message["interviewee_heat_rating"], 4)
 
     def test_cumulative_verification_snapshots_are_not_double_counted(self):
         # A second successful verification stores the full visit history, not only new intervals.
@@ -286,7 +321,7 @@ class RawEventExportTests(unittest.TestCase):
             with engine.begin() as connection:
                 connection.exec_driver_sql("DROP TABLE IF EXISTS raw_test")
                 connection.exec_driver_sql("DROP TABLE IF EXISTS metadata_test")
-            initialize_study_run(engine, "test", {"human_verification_required": True}, "dialogue_v1")
+            initialize_study_run(engine, "test", {"human_verification_required": True}, "dialogue_v2")
             with engine.begin() as connection:
                 insert_raw_events(connection, "test", [{
                     "event_id": "cli-start-event",

@@ -420,7 +420,10 @@ class TravelScreeningTests(unittest.TestCase):
         self.assertEqual(assigned_category.status_code, 200)
         for client, pid in ((first, "first"), (second, "second")):
             received = client.get(f"/api/rooms/ROOM01/messages?room_participant_id={pid}").get_json()
-            self.assertEqual(set(received), {"messages", "partner_typing", "can_send", "question_number", "question_turns_ended", "dialogue_complete", "seconds_remaining", "transition_complete", "dialogue_number"})
+            expected_keys = {"messages", "partner_typing", "can_send", "question_number", "question_turns_ended", "dialogue_complete", "seconds_remaining", "transition_complete", "dialogue_number"}
+            if pid == interviewer_id:
+                expected_keys.add("judgement_available")
+            self.assertEqual(set(received), expected_keys)
             self.assertEqual(received["dialogue_number"], 1)
             self.assertIsNone(received["seconds_remaining"])
             self.assertFalse(received["transition_complete"])
