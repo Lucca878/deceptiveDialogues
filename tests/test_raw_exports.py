@@ -8,7 +8,7 @@ import unittest
 from datetime import datetime
 from unittest.mock import patch
 
-from sqlalchemy import create_engine
+from sqlalchemy import MetaData, Table, create_engine, select
 
 import server
 from app.database import db
@@ -178,6 +178,8 @@ class RawEventExportTests(unittest.TestCase):
         self.assertEqual(dialogues[0]["question_type_interviewer_message_1"], "open-ended")
         self.assertEqual(dialogues[0]["question_heat_interviewer_message_1"], "")
         self.assertEqual(dialogues[0]["interviewee_message_1"], "I visited the waterfront.")
+        self.assertEqual(dialogues[0]["interviewer_report_inappropriate"], "")
+        self.assertEqual(dialogues[0]["interviewee_report_inappropriate"], "")
 
         complete_json = json.loads(next(output_directory.glob("complete_test_*.json")).read_text())
         room_json = json.loads(next(output_directory.glob("room_opaque-room-id_test_*.json")).read_text())
@@ -197,6 +199,148 @@ class RawEventExportTests(unittest.TestCase):
         })
         self.assertEqual(room_json["room"]["dialogues"][0]["turns"][0]["question_type_interviewer_message"], "open-ended")
         self.assertIsNone(room_json["room"]["dialogues"][0]["turns"][0]["question_heat_interviewer_message"])
+        self.assertIsNone(room_json["room"]["dialogues"][0]["interviewer_report_inappropriate"])
+        self.assertIsNone(room_json["room"]["dialogues"][0]["interviewee_report_inappropriate"])
+
+    def _report_event(self, role, value, dialogue_number=1, **overrides):
+        return {
+            "event_id": f"report-{role}-{dialogue_number}",
+            "participant_id": f"participant-{role}",
+            "room_id": "opaque-room-id",
+            "room_code": "ROOM01",
+            "event_type": "dialogue_report_recorded",
+            "dialogue_number": dialogue_number,
+            "occurred_at": "2026-01-01T10:10:40.000+00:00",
+            "event_data": {"report_inappropriate": value, "role": role},
+            **overrides,
+        }
+
+    def _export_room_reports(self, extra_events):
+        with self.engine.begin() as connection:
+            insert_raw_events(connection, "test", extra_events)
+        output_directory = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, output_directory)
+        with server.app.app_context():
+            export_raw_study(output_directory, "test", self.engine)
+        with next(output_directory.glob("rooms_test_*.csv")).open(encoding="utf-8-sig", newline="") as source:
+            csv_rows = list(csv.DictReader(source))
+        room = json.loads(next(output_directory.glob("room_opaque-room-id_test_*.json")).read_text())["room"]
+        combined = json.loads(next(output_directory.glob("complete_test_*.json")).read_text())
+        rooms = json.loads(next(output_directory.glob("rooms_test_*.json")).read_text())
+        self.assertEqual(combined["rooms"][0]["dialogues"], room["dialogues"])
+        self.assertEqual(rooms["rooms"][0]["dialogues"], room["dialogues"])
+        return room["dialogues"], csv_rows
+
+    def test_dialogue_reports_preserve_true_and_false_separately_by_participant(self):
+        dialogues, csv_rows = self._export_room_reports([
+            self._report_event("interviewer", True),
+            self._report_event("interviewee", False),
+        ])
+        self.assertIs(dialogues[0]["interviewer_report_inappropriate"], True)
+        self.assertIs(dialogues[0]["interviewee_report_inappropriate"], False)
+        self.assertEqual(csv_rows[0]["interviewer_report_inappropriate"], "True")
+        self.assertEqual(csv_rows[0]["interviewee_report_inappropriate"], "False")
+
+    def test_dialogue_reports_use_pairing_identity_not_event_role_label(self):
+        dialogues, csv_rows = self._export_room_reports([
+            self._report_event("interviewer", False, event_data={"report_inappropriate": False, "role": "interviewee"}),
+            self._report_event("interviewee", True, event_data={"report_inappropriate": True, "role": "interviewer"}),
+        ])
+        self.assertIs(dialogues[0]["interviewer_report_inappropriate"], False)
+        self.assertIs(dialogues[0]["interviewee_report_inappropriate"], True)
+        self.assertEqual(csv_rows[0]["interviewer_report_inappropriate"], "False")
+        self.assertEqual(csv_rows[0]["interviewee_report_inappropriate"], "True")
+
+    def test_dialogue_reports_do_not_leak_into_another_dialogue(self):
+        second_start = next(event for event in self.events if event["event_type"] == "dialogue_started")
+        dialogues, csv_rows = self._export_room_reports([
+            {**second_start, "event_id": "claim-2", "dialogue_number": 2},
+            self._report_event("interviewer", True),
+            self._report_event("interviewee", False, dialogue_number=2),
+        ])
+        by_number = {dialogue["dialogue_number"]: dialogue for dialogue in dialogues}
+        csv_by_number = {int(row["dialogue_number"]): row for row in csv_rows}
+        self.assertIs(by_number[1]["interviewer_report_inappropriate"], True)
+        self.assertIsNone(by_number[1]["interviewee_report_inappropriate"])
+        self.assertIsNone(by_number[2]["interviewer_report_inappropriate"])
+        self.assertIs(by_number[2]["interviewee_report_inappropriate"], False)
+        self.assertEqual(csv_by_number[1]["interviewee_report_inappropriate"], "")
+        self.assertEqual(csv_by_number[2]["interviewer_report_inappropriate"], "")
+
+    def test_unfinished_dialogue_exports_only_explicit_report_and_leaves_other_status_blank(self):
+        second_start = next(event for event in self.events if event["event_type"] == "dialogue_started")
+        dialogues, csv_rows = self._export_room_reports([
+            {**second_start, "event_id": "unfinished-claim", "dialogue_number": 2},
+            {**second_start, "event_id": "unreported-claim", "dialogue_number": 3},
+            self._report_event("interviewee", True, dialogue_number=2),
+        ])
+        by_number = {dialogue["dialogue_number"]: dialogue for dialogue in dialogues}
+        csv_by_number = {int(row["dialogue_number"]): row for row in csv_rows}
+        self.assertIs(by_number[2]["interviewee_report_inappropriate"], True)
+        self.assertEqual(csv_by_number[2]["interviewee_report_inappropriate"], "True")
+        for number, role in ((2, "interviewer"), (3, "interviewer"), (3, "interviewee")):
+            with self.subTest(dialogue_number=number, role=role):
+                self.assertIsNone(by_number[number][f"{role}_report_inappropriate"])
+                self.assertEqual(csv_by_number[number][f"{role}_report_inappropriate"], "")
+
+    def test_reports_require_matching_room_dialogue_participant_and_boolean_value(self):
+        invalid_events = [
+            self._report_event("interviewer", True, room_id="different-room"),
+            self._report_event("interviewer", True, room_code="ROOM02"),
+            self._report_event("interviewer", True, participant_id="outsider"),
+            self._report_event("interviewer", True, participant_id=None),
+            self._report_event("interviewer", True, dialogue_number=99),
+            self._report_event("interviewer", True, dialogue_number=None),
+            self._report_event("interviewer", "false"),
+            self._report_event("interviewer", 1),
+            self._report_event("interviewer", None),
+        ]
+        for index, event in enumerate(invalid_events):
+            event["event_id"] = f"invalid-report-{index}"
+        dialogues, csv_rows = self._export_room_reports(invalid_events)
+        for role in ("interviewer", "interviewee"):
+            with self.subTest(role=role):
+                self.assertIsNone(dialogues[0][f"{role}_report_inappropriate"])
+                self.assertEqual(csv_rows[0][f"{role}_report_inappropriate"], "")
+
+    def test_report_exports_leave_raw_table_unchanged_and_round_trip_awkward_text(self):
+        awkward_text = 'Liverpool, "waterfront"\nCafé — 日本語'
+        report = self._report_event("interviewer", True)
+        message = next(event for event in self.events if event["event_id"] == "answer-1")
+        with self.engine.begin() as connection:
+            insert_raw_events(connection, "test", [
+                report,
+                {**message, "event_id": "awkward-answer", "event_data": {**message["event_data"], "message": awkward_text}},
+            ])
+        raw_table = Table("raw_test", MetaData(), autoload_with=self.engine)
+        columns_before = list(raw_table.columns.keys())
+        with self.engine.connect() as connection:
+            before = [dict(row) for row in connection.execute(select(raw_table).order_by(raw_table.c.event_id)).mappings()]
+
+        dialogues, csv_rows = self._export_room_reports([])
+        self.assertEqual(dialogues[0]["turns"][0]["interviewee_message"], awkward_text)
+        self.assertEqual(csv_rows[0]["interviewee_message_1"], awkward_text)
+        with tempfile.TemporaryDirectory() as output_directory, server.app.app_context():
+            output = Path(output_directory)
+            export_run_tables(output, "test", self.engine)
+            with (output / "raw_test.csv").open(encoding="utf-8-sig", newline="") as source:
+                reader = csv.DictReader(source)
+                raw_rows = list(reader)
+                self.assertEqual(reader.fieldnames, columns_before)
+            raw_json = json.loads((output / "raw_test.json").read_text())
+            for rows in (raw_rows, raw_json):
+                raw_report = next(row for row in rows if row["event_id"] == report["event_id"])
+                data = raw_report["event_data"]
+                self.assertEqual(json.loads(data) if isinstance(data, str) else data, report["event_data"])
+                raw_message = next(row for row in rows if row["event_id"] == "awkward-answer")
+                data = raw_message["event_data"]
+                self.assertEqual((json.loads(data) if isinstance(data, str) else data)["message"], awkward_text)
+
+        reflected_after = Table("raw_test", MetaData(), autoload_with=self.engine)
+        self.assertEqual(list(reflected_after.columns.keys()), columns_before)
+        with self.engine.connect() as connection:
+            after = [dict(row) for row in connection.execute(select(raw_table).order_by(raw_table.c.event_id)).mappings()]
+        self.assertEqual(after, before)
 
     def test_question_heat_rating_is_linked_to_its_question_in_room_exports(self):
         with self.engine.begin() as connection:

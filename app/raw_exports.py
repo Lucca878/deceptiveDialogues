@@ -34,6 +34,7 @@ ROOM_COLUMNS = (
     "room_id", "room_code", "study_run_id", "condition", "interviewer_participant_id",
     "interviewee_participant_id", "dialogue_duration_seconds", "judgement_duration_seconds",
     "dialogue_number", "claim", "ground_truth", "judgement", "confidence", "correct",
+    "interviewer_report_inappropriate", "interviewee_report_inappropriate",
 ) + tuple(
     column
     for turn_number in range(1, 11)
@@ -308,11 +309,19 @@ def _room_records(events: list[dict[str, Any]], run_id: str) -> list[dict[str, A
         dialogues = []
         question_categories = {}
         question_heat_ratings = {}
+        reports = {}
         for event in room_events:
             if event["event_type"] == "question_type_assigned":
                 question_categories[event["event_data"]["target_event_id"]] = event["event_data"]["question_type"]
             elif event["event_type"] == "question_heat_rated":
                 question_heat_ratings[event["event_data"]["target_event_id"]] = event["event_data"]["heat_rating"]
+            elif event["event_type"] == "dialogue_report_recorded":
+                value = event["event_data"].get("report_inappropriate")
+                if (event.get("room_code") == room_code
+                        and event.get("participant_id") in (interviewer, interviewee)
+                        and isinstance(value, bool)):
+                    # Pairing identity, not the event's role label, selects the export column.
+                    reports.setdefault((event.get("dialogue_number"), event["participant_id"]), value)
 
         for started in (event for event in room_events if event["event_type"] == "dialogue_started"):
             dialogue_number = started["dialogue_number"]
@@ -354,6 +363,8 @@ def _room_records(events: list[dict[str, Any]], run_id: str) -> list[dict[str, A
                 "judgement": judgement_data.get("judgement"),
                 "confidence": judgement_data.get("confidence"),
                 "correct": judgement_data.get("correct"),
+                "interviewer_report_inappropriate": reports.get((dialogue_number, interviewer)),
+                "interviewee_report_inappropriate": reports.get((dialogue_number, interviewee)),
                 "started_at": _timestamp(started.get("started_at")),
                 "conversation_ended_at": _timestamp(completed.get("ended_at")),
                 "judgement_submitted_at": _timestamp(judgement.get("occurred_at")),
@@ -446,6 +457,8 @@ def _room_csv_row(room: dict[str, Any], dialogue: dict[str, Any]) -> dict[str, A
         "judgement": dialogue["judgement"],
         "confidence": dialogue["confidence"],
         "correct": dialogue["correct"],
+        "interviewer_report_inappropriate": dialogue["interviewer_report_inappropriate"],
+        "interviewee_report_inappropriate": dialogue["interviewee_report_inappropriate"],
     }
     # Pair the separate raw interviewer and interviewee events by the server-assigned turn number.
     turns: dict[int, dict[str, Any]] = {}

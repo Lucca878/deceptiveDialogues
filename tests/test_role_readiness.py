@@ -1,6 +1,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from datetime import datetime
+from threading import Barrier
 import unittest
 from unittest.mock import patch
 
@@ -217,14 +218,427 @@ class RoleReadinessTests(unittest.TestCase):
         return response.get_json()
 
     def assert_chat_blocked(self, client, participant_id):
-        for method, suffix in (("GET", "/messages"), ("POST", "/messages"), ("POST", "/typing")):
+        for method, suffix in (("GET", "/messages"), ("POST", "/messages"), ("POST", "/typing"), ("POST", "/report-inappropriate")):
             with self.subTest(method=method, suffix=suffix, participant_id=participant_id):
                 response = client.open(
                     f"/api/rooms/ROOM01{suffix}?room_participant_id={participant_id}",
-                    method=method, json={"room_participant_id": participant_id, "text": "Hello"},
+                    method=method, json={"room_participant_id": participant_id, "text": "Hello", "dialogue_number": 1},
                 )
                 self.assertEqual(response.status_code, 403)
                 self.assertIn("error", response.get_json())
+
+    def report(self, client, room_participant_id, dialogue_number=1, **extra):
+        return client.post("/api/rooms/ROOM01/report-inappropriate", json={
+            "room_participant_id": room_participant_id,
+            "dialogue_number": dialogue_number,
+            **extra,
+        })
+
+    def report_events(self, room):
+        return [event for event in room["raw_events"] if event["event_type"] == "dialogue_report_recorded"]
+
+    def report_poll(self, client, participant_id):
+        response = client.get("/api/rooms/ROOM01/messages", query_string={
+            "room_participant_id": participant_id,
+        })
+        self.assertEqual(response.status_code, 200)
+        return response.get_json()
+
+    def test_reports_allowed_for_both_roles_conditions_and_stages(self):
+        for condition in ("control", "feedback"):
+            for stage in ("opening", "category", "reply", "answer", "heat", "judgement", "judged"):
+                for role in ("interviewer", "interviewee"):
+                    with self.subTest(condition=condition, stage=stage, role=role):
+                        # Re-pair with the same eligible sessions for independent stage cases.
+                        with server.rooms_lock:
+                            server.rooms.clear()
+                        if stage in ("judgement", "judged"):
+                            prepared = self.prepare_judgement(condition)
+                        else:
+                            prepared = self.prepare_message_turn()
+                        room, interviewer, interviewer_id, interviewee, interviewee_id = prepared
+                        room["conditions"] = {interviewer_id: condition}
+                        if stage in ("category", "reply", "answer", "heat"):
+                            self.assertEqual(interviewer.post("/api/rooms/ROOM01/messages", json={
+                                "room_participant_id": interviewer_id, "text": "What stood out?",
+                            }).status_code, 201)
+                        if stage in ("answer", "heat"):
+                            self.assertEqual(interviewee.post("/api/rooms/ROOM01/messages", json={
+                                "room_participant_id": interviewee_id, "text": "The architecture.",
+                            }).status_code, 201)
+                        if stage in ("reply", "heat"):
+                            self.assertEqual(interviewer.post("/api/rooms/ROOM01/question-type", json={
+                                "room_participant_id": interviewer_id, "question_type": "open-ended",
+                            }).status_code, 200)
+                        if stage == "judged":
+                            self.assertEqual(interviewer.post("/api/rooms/ROOM01/judgement", json={
+                                "room_participant_id": interviewer_id, "judgement": "true", "confidence": 80,
+                            }).status_code, 201)
+                        client, pid = (interviewer, interviewer_id) if role == "interviewer" else (interviewee, interviewee_id)
+                        claim_before = deepcopy(room["current_claim"])
+                        next_speaker = room["next_speaker"]
+                        response = self.report(client, pid)
+                        self.assertEqual(response.status_code, 201)
+                        for private_key in ("truth_status", "ground_truth", "correct", "condition", "raw_events", "partner_report", "interviewer_report", "interviewee_report"):
+                            self.assertNotIn(private_key, response.get_data(as_text=True))
+                        self.assertEqual(room["current_claim"], claim_before)
+                        self.assertEqual(room["next_speaker"], next_speaker)
+                        self.assertEqual(len(self.report_events(room)), 1)
+                        self.assertIs(self.report_poll(client, pid)["report_inappropriate"], True)
+                        self.assertIs(self.report_poll(client, pid)["report_available"], True)
+
+    def test_report_uses_server_identity_role_and_utc_timestamp(self):
+        room, _, _, interviewee, interviewee_id = self.prepare_message_turn()
+        reported_at = "2026-01-01T10:00:05.123+00:00"
+        with patch("server._utc_timestamp", return_value=reported_at):
+            response = self.report(
+                interviewee, interviewee_id, role="interviewer", participant_id="forged-participant",
+                timestamp="1900-01-01T00:00:00+00:00", occurred_at="forged-time",
+                room_id="forged-room", event_id="forged-event", report_inappropriate=False,
+            )
+        self.assertEqual(response.status_code, 201)
+        events = self.report_events(room)
+        self.assertEqual(len(events), 1)
+        event = events[0]
+        self.assertEqual(event["participant_id"], room["participant_ids"][interviewee_id])
+        self.assertEqual(event["room_id"], room["archive_id"])
+        self.assertEqual(event["room_code"], "ROOM01")
+        self.assertEqual(event["dialogue_number"], 1)
+        self.assertIsNone(event.get("turn_number"))
+        self.assertEqual(event["occurred_at"], reported_at)
+        self.assertEqual(datetime.fromisoformat(event["occurred_at"]).utcoffset().total_seconds(), 0)
+        self.assertEqual(event["event_data"], {"report_inappropriate": True, "role": "interviewee"})
+        self.assertIs(event["event_data"]["report_inappropriate"], True)
+        self.assertRegex(event["event_id"], r"^[0-9a-f]{32}$")
+
+    def test_report_poll_is_private_and_does_not_change_protocol(self):
+        room, interviewer, interviewer_id, interviewee, interviewee_id = self.prepare_message_turn()
+        with patch("server.monotonic", return_value=100.0):
+            before_partner = self.report_poll(interviewer, interviewer_id)
+            before_self = self.report_poll(interviewee, interviewee_id)
+            state = deepcopy(room)
+            self.assertEqual(self.report(interviewee, interviewee_id).status_code, 201)
+            after_partner = self.report_poll(interviewer, interviewer_id)
+            after_self = self.report_poll(interviewee, interviewee_id)
+        self.assertEqual(after_partner, before_partner)
+        self.assertEqual(after_self, {**before_self, "report_inappropriate": True})
+        for key in ("messages", "typing", "next_speaker", "current_claim", "current_claim_index", "dialogues", "ready"):
+            self.assertEqual(room[key], state[key], key)
+        self.assertEqual(room["raw_events"][:-1], state["raw_events"])
+        self.assertEqual(room["raw_events"][-1]["event_type"], "dialogue_report_recorded")
+        for payload in (after_self, after_partner):
+            self.assertEqual({key for key in payload if "report" in key}, {"report_inappropriate", "report_available"})
+            for private_key in ("truth_status", "ground_truth", "condition", "conditions", "raw_events", "participant_ids"):
+                self.assertNotIn(private_key, payload)
+
+    def test_report_retry_is_idempotent(self):
+        room, interviewer, interviewer_id, _, _ = self.prepare_message_turn()
+        self.assertEqual(self.report(interviewer, interviewer_id).status_code, 201)
+        first_event = deepcopy(self.report_events(room)[0])
+        with patch("server._utc_timestamp", return_value="2026-01-01T11:00:00.000+00:00"):
+            for _ in range(3):
+                self.assertEqual(self.report(interviewer, interviewer_id).status_code, 200)
+        self.assertEqual(self.report_events(room), [first_event])
+
+    def test_concurrent_reports_create_one_event(self):
+        room, _, _, interviewee, interviewee_id = self.prepare_message_turn()
+        with interviewee.session_transaction() as browser_session:
+            saved_session = dict(browser_session)
+        barrier = Barrier(2)
+
+        def submit_report(_):
+            client = server.app.test_client()
+            with client.session_transaction() as browser_session:
+                browser_session.update(saved_session)
+            barrier.wait(timeout=10)
+            return self.report(client, interviewee_id).status_code
+
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            statuses = list(executor.map(submit_report, range(2)))
+        self.assertCountEqual(statuses, [200, 201])
+        self.assertEqual(len(self.report_events(room)), 1)
+
+    def test_report_racing_continue_records_one_final_value(self):
+        room, interviewer, interviewer_id, interviewee, interviewee_id = self.prepare_judgement("feedback")
+        self.assertEqual(interviewer.post("/api/rooms/ROOM01/judgement", json={
+            "room_participant_id": interviewer_id, "judgement": "true", "confidence": 80,
+        }).status_code, 201)
+        sessions = {}
+        for client, pid in ((interviewer, interviewer_id), (interviewee, interviewee_id)):
+            with client.session_transaction() as browser_session:
+                sessions[pid] = dict(browser_session)
+        barrier = Barrier(2)
+
+        def submit(action):
+            pid = interviewee_id if action == "report-inappropriate" else interviewer_id
+            client = server.app.test_client()
+            with client.session_transaction() as browser_session:
+                browser_session.update(sessions[pid])
+            barrier.wait(timeout=10)
+            return client.post(f"/api/rooms/ROOM01/{action}", json={
+                "room_participant_id": pid, "dialogue_number": 1,
+            }).status_code
+
+        with patch("server.monotonic", return_value=100.0), ThreadPoolExecutor(max_workers=2) as executor:
+            report_status, continue_status = list(executor.map(submit, ("report-inappropriate", "continue")))
+        self.assertEqual(continue_status, 201)
+        self.assertIn(report_status, (201, 409))
+        events = self.report_events(room)
+        self.assertEqual(len(events), 2)
+        own_events = [event for event in events if event["participant_id"] == room["participant_ids"][interviewee_id]]
+        self.assertEqual(len(own_events), 1)
+        self.assertIs(own_events[0]["event_data"]["report_inappropriate"], report_status == 201)
+        interviewer_events = [event for event in events if event["participant_id"] == room["participant_ids"][interviewer_id]]
+        self.assertEqual(len(interviewer_events), 1)
+        self.assertIs(interviewer_events[0]["event_data"]["report_inappropriate"], False)
+
+    def test_report_rejects_non_object_or_malformed_json(self):
+        room, interviewer, _, _, _ = self.prepare_message_turn()
+        for body in ("", "{", "null", "[]", '[{"room_participant_id":"first","dialogue_number":1}]', '"text"', "true", "1", "1.5"):
+            with self.subTest(body=body):
+                response = interviewer.post("/api/rooms/ROOM01/report-inappropriate", data=body, content_type="application/json")
+                self.assertEqual(response.status_code, 400)
+                self.assertIn("error", response.get_json())
+        response = interviewer.post("/api/rooms/ROOM01/report-inappropriate", data={
+            "room_participant_id": "first", "dialogue_number": "1",
+        })
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(self.report_events(room), [])
+
+    def test_report_requires_strict_dialogue_integer(self):
+        room, interviewer, interviewer_id, _, _ = self.prepare_message_turn()
+        for number in (None, True, False, 0, -1, 11, 999, 1.0, 1.5, "1", "10", [], {}):
+            with self.subTest(number=number):
+                response = self.report(interviewer, interviewer_id, dialogue_number=number)
+                self.assertEqual(response.status_code, 400)
+                self.assertIn("error", response.get_json())
+        missing = interviewer.post("/api/rooms/ROOM01/report-inappropriate", json={"room_participant_id": interviewer_id})
+        self.assertEqual(missing.status_code, 400)
+        self.assertEqual(self.report_events(room), [])
+
+    def test_report_requires_valid_participant_id(self):
+        room, interviewer, _, _, _ = self.prepare_message_turn()
+        for invalid in (None, "", "x" * 65, True, 1, [], {}):
+            with self.subTest(invalid=invalid):
+                self.assertEqual(self.report(interviewer, invalid).status_code, 400)
+        self.assertEqual(interviewer.post("/api/rooms/ROOM01/report-inappropriate", json={"dialogue_number": 1}).status_code, 400)
+        self.assertEqual(self.report_events(room), [])
+
+    def test_report_requires_ready_bound_membership(self):
+        room, interviewer, interviewer_id, interviewee, interviewee_id = self.prepare_message_turn()
+        outsider = self.eligible_client()
+        for client, pid in ((outsider, interviewer_id), (interviewer, interviewee_id), (interviewee, interviewer_id)):
+            with self.subTest(claimed=pid, client=client):
+                response = self.report(client, pid)
+                self.assertEqual(response.status_code, 403)
+                self.assertIn("error", response.get_json())
+        for ready in (set(), {interviewer_id}, {interviewee_id}):
+            room["ready"] = ready
+            for client, pid in ((interviewer, interviewer_id), (interviewee, interviewee_id)):
+                self.assertEqual(self.report(client, pid).status_code, 403)
+        self.assertEqual(self.report_events(room), [])
+
+    def test_report_rejects_missing_claim_transition_and_completed_study(self):
+        room, interviewer, interviewer_id, _, _ = self.prepare_message_turn()
+        original_claim = deepcopy(room["current_claim"])
+        for state in ("before-claim", "transition", "after-transition", "completed"):
+            with self.subTest(state=state):
+                room["current_claim"] = deepcopy(original_claim)
+                room["current_claim_index"] = 0
+                room.pop("transition_end", None)
+                if state in ("before-claim", "after-transition", "completed"):
+                    room["current_claim"] = None
+                if state in ("transition", "after-transition"):
+                    room["transition_end"] = 103.0
+                if state == "completed":
+                    room["current_claim_index"] = 10
+                response = self.report(interviewer, interviewer_id)
+                self.assertEqual(response.status_code, 409)
+                self.assertIn("error", response.get_json())
+        self.assertEqual(self.report_events(room), [])
+
+    def test_report_poll_flags_follow_claim_transition_and_completion(self):
+        room, interviewer, interviewer_id, interviewee, interviewee_id = self.prepare_judgement("feedback")
+        self.assertEqual(self.report(interviewee, interviewee_id).status_code, 201)
+        self.assertEqual(interviewer.post("/api/rooms/ROOM01/judgement", json={
+            "room_participant_id": interviewer_id, "judgement": "true", "confidence": 80,
+        }).status_code, 201)
+        with patch("server.monotonic", return_value=100.0):
+            self.assertEqual(interviewer.post("/api/rooms/ROOM01/continue", json={"room_participant_id": interviewer_id}).status_code, 201)
+            for client, pid, reported in ((interviewer, interviewer_id, False), (interviewee, interviewee_id, True)):
+                poll = self.report_poll(client, pid)
+                self.assertIs(poll["report_inappropriate"], reported)
+                self.assertIs(poll["report_available"], False)
+                self.assertEqual(poll["dialogue_number"], 1)
+        with patch("server.monotonic", return_value=104.0):
+            for client, pid in ((interviewer, interviewer_id), (interviewee, interviewee_id)):
+                poll = self.report_poll(client, pid)
+                self.assertIsNone(poll["dialogue_number"])
+                self.assertIs(poll["report_inappropriate"], False)
+                self.assertIs(poll["report_available"], False)
+            room["current_claim_index"] = 10
+            self.assertIs(self.report_poll(interviewer, interviewer_id)["dialogue_complete"], True)
+            self.assertIs(self.report_poll(interviewer, interviewer_id)["report_available"], False)
+            self.assertIs(self.report_poll(interviewer, interviewer_id)["report_inappropriate"], False)
+
+    def test_true_report_replay_after_completion_remains_idempotent(self):
+        room, interviewer, interviewer_id, interviewee, interviewee_id = self.prepare_message_turn()
+        self.assertEqual(self.report(interviewee, interviewee_id).status_code, 201)
+        first_event = deepcopy(self.report_events(room)[0])
+        room["current_claim"] = None
+        room["next_speaker"] = None
+        for claim_index in (1, 10):
+            with self.subTest(claim_index=claim_index):
+                room["current_claim_index"] = claim_index
+                self.assertEqual(self.report(interviewee, interviewee_id, 1).status_code, 200)
+                self.assertEqual(self.report(interviewer, interviewer_id, 1).status_code, 409)
+                self.assertEqual(self.report_events(room), [first_event])
+                self.assertIs(self.report_poll(interviewee, interviewee_id)["report_inappropriate"], False)
+        room["ready"].remove(interviewer_id)
+        self.assertEqual(self.report(interviewee, interviewee_id, 1).status_code, 403)
+
+    def test_continue_finalizes_only_nonreporters_at_continue_timestamp(self):
+        reported_at = "2026-01-01T10:00:15.000+00:00"
+        continued_at = "2026-01-01T10:00:50.000+00:00"
+        for condition in ("control", "feedback"):
+            for reported_roles in ((), ("interviewer",), ("interviewee",), ("interviewer", "interviewee")):
+                with self.subTest(condition=condition, reported_roles=reported_roles):
+                    with server.rooms_lock:
+                        server.rooms.clear()
+                    room, interviewer, interviewer_id, interviewee, interviewee_id = self.prepare_judgement(condition)
+                    with patch("server._utc_timestamp", return_value=reported_at):
+                        for client, pid in ((interviewer, interviewer_id), (interviewee, interviewee_id)):
+                            if room["participants"][pid] in reported_roles:
+                                self.assertEqual(self.report(client, pid).status_code, 201)
+                    true_events = deepcopy(self.report_events(room))
+                    self.assertEqual(interviewer.post("/api/rooms/ROOM01/judgement", json={
+                        "room_participant_id": interviewer_id, "judgement": "true", "confidence": 80,
+                    }).status_code, 201)
+                    with patch("server._utc_timestamp", return_value=continued_at), patch("server.monotonic", return_value=100.0):
+                        self.assertEqual(interviewer.post("/api/rooms/ROOM01/continue", json={"room_participant_id": interviewer_id}).status_code, 201)
+                        self.assertEqual(interviewer.post("/api/rooms/ROOM01/continue", json={"room_participant_id": interviewer_id}).status_code, 409)
+                    events = self.report_events(room)
+                    self.assertEqual(len(events), 2)
+                    self.assertEqual(len({event["event_id"] for event in events}), 2)
+                    self.assertCountEqual([event["participant_id"] for event in events], list(room["participant_ids"].values()))
+                    for event in events:
+                        role = event["event_data"]["role"]
+                        reported = role in reported_roles
+                        pid = interviewer_id if role == "interviewer" else interviewee_id
+                        self.assertEqual(event["participant_id"], room["participant_ids"][pid])
+                        self.assertEqual(event["event_data"], {"report_inappropriate": reported, "role": role})
+                        self.assertIs(event["event_data"]["report_inappropriate"], reported)
+                        self.assertEqual(event["occurred_at"], reported_at if reported else continued_at)
+                        self.assertEqual(event["dialogue_number"], 1)
+                        self.assertEqual(event["room_id"], room["archive_id"])
+                        self.assertEqual(event["room_code"], "ROOM01")
+                        if reported:
+                            self.assertIn(event, true_events)
+
+    def test_invalid_continue_and_unfinished_dialogues_create_no_false_reports(self):
+        room, interviewer, interviewer_id, interviewee, interviewee_id = self.prepare_judgement("control")
+        self.assertEqual(interviewer.post("/api/rooms/ROOM01/continue", json={"room_participant_id": interviewer_id}).status_code, 403)
+        self.assertEqual(self.report_events(room), [])
+        self.assertEqual(interviewer.post("/api/rooms/ROOM01/judgement", json={
+            "room_participant_id": interviewer_id, "judgement": "true", "confidence": 80,
+        }).status_code, 201)
+        self.assertEqual(interviewee.post("/api/rooms/ROOM01/continue", json={"room_participant_id": interviewee_id}).status_code, 403)
+        self.assertEqual(interviewer.post("/api/rooms/ROOM01/continue", json={"room_participant_id": interviewee_id}).status_code, 403)
+        for client, pid in ((interviewer, interviewer_id), (interviewee, interviewee_id)):
+            self.report_poll(client, pid)
+        self.assertEqual(self.report_events(room), [])
+        self.assertEqual(self.report(interviewee, interviewee_id).status_code, 201)
+        self.assertEqual(interviewer.get("/dialogue").status_code, 200)
+        self.assertEqual(len(self.report_events(room)), 1)
+        self.assertIs(self.report_events(room)[0]["event_data"]["report_inappropriate"], True)
+
+    def test_report_reload_next_dialogue_and_stale_replays(self):
+        room, interviewer, interviewer_id, interviewee, interviewee_id = self.prepare_message_turn()
+        self.assertEqual(self.report(interviewee, interviewee_id).status_code, 201)
+        first_event = deepcopy(self.report_events(room)[0])
+        self.assertEqual(interviewee.get("/dialogue").status_code, 200)
+        self.assertIs(self.report_poll(interviewee, interviewee_id)["report_inappropriate"], True)
+        room["current_claim"]["judgement"] = {"judgement": "true", "confidence": 80, "correct": True}
+        with patch("server.monotonic", return_value=100.0):
+            self.assertEqual(interviewer.post("/api/rooms/ROOM01/continue", json={"room_participant_id": interviewer_id}).status_code, 201)
+            self.assertEqual(self.report(interviewee, interviewee_id).status_code, 200)
+            self.assertEqual(self.report(interviewer, interviewer_id).status_code, 409)
+        with patch("server.monotonic", return_value=104.0):
+            for client in (interviewer, interviewee):
+                self.assertEqual(client.get("/dialogue").status_code, 200)
+            for client, pid in ((interviewer, interviewer_id), (interviewee, interviewee_id)):
+                poll = self.report_poll(client, pid)
+                self.assertEqual(poll["dialogue_number"], 2)
+                self.assertIs(poll["report_inappropriate"], False)
+                self.assertIs(poll["report_available"], True)
+            self.assertEqual(self.report(interviewee, interviewee_id, 1).status_code, 200)
+            self.assertEqual(self.report(interviewer, interviewer_id, 1).status_code, 409)
+            self.assertIs(self.report_poll(interviewee, interviewee_id)["report_inappropriate"], False)
+            self.assertEqual(self.report(interviewee, interviewee_id, 2).status_code, 201)
+        self.assertIn(first_event, self.report_events(room))
+        self.assertEqual(len(self.report_events(room)), 3)
+
+    def test_report_rejects_unreported_mismatched_dialogue(self):
+        room, interviewer, interviewer_id, _, _ = self.prepare_message_turn()
+        for number in (2, 10):
+            self.assertEqual(self.report(interviewer, interviewer_id, number).status_code, 409)
+        room["current_claim"]["dialogue_id"] = 2
+        room["current_claim_index"] = 1
+        self.assertEqual(self.report(interviewer, interviewer_id, 1).status_code, 409)
+        self.assertEqual(self.report_events(room), [])
+
+    def test_report_accepts_tenth_dialogue(self):
+        room, interviewer, interviewer_id, interviewee, interviewee_id = self.prepare_message_turn()
+        room["current_claim"]["dialogue_id"] = 10
+        room["current_claim_index"] = 9
+        for client, pid in ((interviewer, interviewer_id), (interviewee, interviewee_id)):
+            self.assertEqual(self.report(client, pid, 10).status_code, 201)
+            poll = self.report_poll(client, pid)
+            self.assertEqual(poll["dialogue_number"], 10)
+            self.assertIs(poll["report_inappropriate"], True)
+        self.assertEqual([event["dialogue_number"] for event in self.report_events(room)], [10, 10])
+
+    def test_report_events_persist_once_through_feedback(self):
+        room, interviewer, interviewer_id, interviewee, interviewee_id = self.prepare_message_turn()
+        reported_at = "2026-01-01T10:00:15.000+00:00"
+        continued_at = "2026-01-01T10:00:50.000+00:00"
+        with patch("server._utc_timestamp", return_value=reported_at):
+            self.assertEqual(self.report(interviewee, interviewee_id).status_code, 201)
+        room["current_claim"]["dialogue_id"] = 1
+        room["current_claim"]["judgement"] = {"judgement": "true", "confidence": 80, "correct": True}
+        with patch("server._utc_timestamp", return_value=continued_at), patch("server.monotonic", return_value=100.0):
+            self.assertEqual(interviewer.post("/api/rooms/ROOM01/continue", json={"room_participant_id": interviewer_id}).status_code, 201)
+        buffered = deepcopy(self.report_events(room))
+        # Skip the remaining nine dialogues, not the production feedback persistence path.
+        room["current_claim"] = None
+        room["current_claim_index"] = 10
+        room["next_speaker"] = None
+        for client in (interviewer, interviewee, interviewer):
+            response = client.post("/submit_feedback", data={
+                "task_skill": "5", "task_difficulty": "4", "task_motivation": "6",
+                "strategy": "Ask focused questions", "additional_feedback": "",
+            })
+            self.assertEqual(response.status_code, 302)
+            self.assertEqual(response.location, "/debriefing")
+        with server.app.app_context():
+            raw_table = Table("raw_test", MetaData(), autoload_with=db.engine)
+            saved = db.session.execute(select(raw_table).where(raw_table.c.event_type == "dialogue_report_recorded")).mappings().all()
+        self.assertEqual(len(saved), 2)
+        self.assertCountEqual([event["event_id"] for event in saved], [event["event_id"] for event in buffered])
+        for expected in buffered:
+            actual = next(event for event in saved if event["event_id"] == expected["event_id"])
+            for key in ("participant_id", "room_id", "room_code", "dialogue_number", "event_data"):
+                self.assertEqual(actual[key], expected[key])
+            self.assertEqual(actual["occurred_at"], datetime.fromisoformat(expected["occurred_at"]).replace(tzinfo=None))
+
+    def test_report_requires_human_verification(self):
+        room, interviewer, interviewer_id, _, _ = self.prepare_message_turn()
+        with patch.dict(server.app.config, TURNSTILE_ENABLED=True), patch("server._human_verification_configured", return_value=True), patch("server.urlopen") as upstream:
+            response = self.report(interviewer, interviewer_id)
+        self.assertEqual(response.status_code, 403)
+        self.assertEqual(response.get_json()["verification_url"], "/verify-human")
+        upstream.assert_not_called()
+        self.assertEqual(self.report_events(room), [])
 
     def test_final_continue_routes_both_participants_to_feedback(self):
         self.pair()

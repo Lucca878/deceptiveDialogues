@@ -1668,6 +1668,72 @@ def set_question_heat(code):
     return jsonify(ok=True), 201
 
 
+def _dialogue_report(room, room_participant_id, dialogue_number):
+    """Called under rooms_lock; find only this participant's report for this dialogue."""
+    participant_id = room["participant_ids"][room_participant_id]
+    return next((
+        event for event in room.get("raw_events", [])
+        if event["event_type"] == "dialogue_report_recorded"
+        and event["participant_id"] == participant_id
+        and event["dialogue_number"] == dialogue_number
+    ), None)
+
+
+def _record_dialogue_report(room, code, room_participant_id, reported, occurred_at):
+    """Called under rooms_lock; append a server-owned report outcome exactly once."""
+    dialogue_number = room["current_claim"]["dialogue_id"]
+    if _dialogue_report(room, room_participant_id, dialogue_number) is None:
+        room.setdefault("raw_events", []).append(_new_raw_event(
+            "dialogue_report_recorded",
+            {"report_inappropriate": reported, "role": room["participants"][room_participant_id]},
+            participant_id=room["participant_ids"][room_participant_id],
+            room_id=room["archive_id"],
+            room_code=code.upper(),
+            dialogue_number=dialogue_number,
+            occurred_at=occurred_at,
+        ))
+
+
+@app.post("/api/rooms/<code>/report-inappropriate")
+@consent_required
+@screening_required
+@instructions_required
+def report_inappropriate(code):
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify(error="A valid report request is required."), 400
+    room_participant_id = _get_room_participant_id(data)
+    dialogue_number = data.get("dialogue_number")
+    if room_participant_id is None:
+        return jsonify(error="A room participant ID is required."), 400
+    if (
+        isinstance(dialogue_number, bool)
+        or not isinstance(dialogue_number, int)
+        or not 1 <= dialogue_number <= 10
+    ):
+        return jsonify(error="A valid dialogue number is required."), 400
+
+    with rooms_lock:
+        room, room_participant_id = _bound_room(code, room_participant_id)
+        if room is None or not _chat_ready(room):
+            return jsonify(error="This action is not available."), 403
+        existing = _dialogue_report(room, room_participant_id, dialogue_number)
+        if existing is not None:
+            # Lost-response retries remain safe even after this dialogue has ended.
+            if existing["event_data"]["report_inappropriate"] is True:
+                return jsonify(ok=True), 200
+            return jsonify(error="This action is no longer available for that dialogue."), 409
+        claim = room["current_claim"]
+        if (
+            claim is None
+            or claim["dialogue_id"] != dialogue_number
+            or room.get("transition_end") is not None
+        ):
+            return jsonify(error="This action is not available for that dialogue."), 409
+        _record_dialogue_report(room, code, room_participant_id, True, _utc_timestamp())
+    return jsonify(ok=True), 201
+
+
 # POST endpoint for the interviewer to submit a true/false judgement and 0–100 confidence after all ten answers; derive the role and active dialogue ID from the bound room, then store the judgement on its current_claim.
 @app.post("/api/rooms/<code>/judgement") # Endpoint for the interviewer to submit a true/false judgement and confidence after all ten answers
 @consent_required
@@ -1764,6 +1830,9 @@ def continue_claim(code):
 
         # End judgement timing on the interviewer's Continue click, including any feedback wait.
         judgement_ended_at = _utc_timestamp()
+        # Close reporting at the same boundary, without inventing false outcomes for unfinished dialogues.
+        for participant in room["participants"]:
+            _record_dialogue_report(room, code, participant, False, judgement_ended_at)
         judgement_started_at = room["current_claim"].get("judgement_started_at")
         judgement_duration_seconds = 0.0
         if judgement_started_at:
@@ -1923,6 +1992,11 @@ def get_room_messages(code):
         # Report only the completion boolean, never the private shuffled claim order.
         dialogue_complete = _dialogue_complete(room)
         dialogue_number = current_claim["dialogue_id"] if current_claim else None
+        own_report = _dialogue_report(room, room_participant_id, dialogue_number) if current_claim else None
+        own_report_inappropriate = bool(
+            own_report and own_report["event_data"].get("report_inappropriate") is True
+        )
+        report_available = current_claim is not None and room.get("transition_end") is None
         # This response is bound to the requester; it exposes no city answer or claim truth.
         can_send = room["next_speaker"] == room["participants"][room_participant_id]
         if room["participants"][room_participant_id] == "interviewer" and (
@@ -1950,6 +2024,8 @@ def get_room_messages(code):
         seconds_remaining=seconds_remaining,
         transition_complete=transition_complete,
         dialogue_number=dialogue_number,
+        report_inappropriate=own_report_inappropriate,
+        report_available=report_available,
     )
     if interviewer_question_type_pending:
         # Keep category-workflow state out of the interviewee's response.

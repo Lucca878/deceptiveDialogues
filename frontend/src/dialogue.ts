@@ -21,6 +21,9 @@ const questionCounter = getElement<HTMLParagraphElement>("#question-counter"); /
 const questionProgressNote = getElement<HTMLSpanElement>("#question-progress-note"); // Supporting question progress status
 const questionProgressTrack = getElement<HTMLDivElement>("#question-progress-track"); // Accessible progress bar
 const questionProgressFill = getElement<HTMLSpanElement>("#question-progress-fill"); // Visual progress bar fill
+const reportControls = getElement<HTMLDivElement>("#report-controls");
+const reportButton = getElement<HTMLButtonElement>("#report-inappropriate");
+const reportStatus = getElement<HTMLParagraphElement>("#report-status");
 const role = sessionStorage.getItem("chat-role"); // User's role in the chat (interviewer or interviewee)
 const transitionPanel = getElement<HTMLDivElement>("#transition-panel"); // Shared waiting/countdown panel
 const transitionMessage = getElement<HTMLParagraphElement>("#transition-message"); // Neutral status before the shared countdown
@@ -93,6 +96,59 @@ if (
   let questionHeatDialogueNumber: number | null = null; // Server-reported dialogue used to reject stale rating retries.
   let questionHeatTurnNumber: number | null = null; // Server-reported turn used to reject stale rating retries.
   let messageRequestPending = false; // Prevents duplicate message submissions while the server is processing one.
+  let reportState = {
+    dialogueNumber: null as number | null,
+    available: false,
+    recorded: false,
+    pending: false,
+    status: "",
+  };
+
+  function renderReportControls(): void {
+    reportControls.hidden = !reportState.available;
+    reportButton.disabled = !reportState.available || reportState.pending || reportState.recorded;
+    const status = reportState.recorded ? "Report recorded." : reportState.status;
+    // Avoid re-announcing an unchanged status on every poll.
+    if (reportStatus.textContent !== status) reportStatus.textContent = status;
+  }
+
+  reportButton.addEventListener("click", async () => {
+    if (!reportState.available || reportState.pending || reportState.recorded || reportState.dialogueNumber === null) return;
+    // Keep this request bound to its dialogue, independently of chat and later polls.
+    const submittedState = reportState;
+    submittedState.pending = true;
+    submittedState.status = "";
+    renderReportControls();
+    try {
+      const response = await fetch(`/api/rooms/${encodeURIComponent(activeRoomCode)}/report-inappropriate`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          room_participant_id: activeRoomParticipantId,
+          dialogue_number: submittedState.dialogueNumber,
+        }),
+      });
+      if (response.ok) {
+        if (reportState !== submittedState) return;
+        submittedState.recorded = true;
+      } else {
+        const data = await response.json() as { error?: string };
+        if (reportState !== submittedState || submittedState.recorded) return;
+        submittedState.status = typeof data.error === "string"
+          ? data.error
+          : "Could not record your report. Please try again.";
+      }
+    } catch {
+      if (reportState !== submittedState || submittedState.recorded) return;
+      submittedState.status = "Could not record your report. Please try again.";
+    } finally {
+      if (reportState === submittedState) {
+        submittedState.pending = false;
+        renderReportControls();
+      }
+    }
+  });
+
   const renderedMessageIds = new Set<number>(); // Set of message IDs that have already been rendered to avoid duplicates
   const mazeSize = 9; // Increase the optional client-only maze to make routes less predictable.
   const minimumMazePathLength = 24; // Reject layouts with a short, obvious route to the exit.
@@ -304,11 +360,24 @@ if (
         question_turns_ended?: boolean;
         dialogue_complete?: boolean;
         dialogue_number?: number | null; // Active dialogue number, or null when no claim is active
+        report_inappropriate?: boolean; // Only this participant's report for the current dialogue.
+        report_available?: boolean;
         transition_complete?: boolean;
         error?: string;
         seconds_remaining?: number;
       };
       if (!response.ok) throw new Error(data.error ?? "Could not load messages."); // Throw an error if the response is not OK
+      const reportDialogueNumber = Number.isInteger(data.dialogue_number) && data.dialogue_number! > 0
+        ? data.dialogue_number!
+        : null;
+      if (reportState.dialogueNumber !== reportDialogueNumber) {
+        // A new object also prevents late responses for an old dialogue from changing this one.
+        reportState = { dialogueNumber: reportDialogueNumber, available: false, recorded: false, pending: false, status: "" };
+      }
+      reportState.available = data.report_available === true && reportDialogueNumber !== null;
+      // A poll started before a successful POST must not undo the recorded state.
+      reportState.recorded = reportState.recorded || data.report_inappropriate === true;
+      renderReportControls();
       const countdownActive = typeof data.seconds_remaining === "number";
       const questionTypePending = role === "interviewer" && data.question_type_pending === true;
       const questionHeatPending = role === "interviewee" && data.question_heat_pending === true;

@@ -146,6 +146,11 @@
         <!-- Removed as now included in the feedback div -->
       </form>
       {% endif %}
+      <!-- Shared by both roles, outside the chat and judgement forms. -->
+      <div class="report-controls" id="report-controls" hidden>
+        <button class="report-button" id="report-inappropriate" type="button" aria-describedby="report-status" disabled>Report inappropriate behaviour</button>
+        <p class="report-status" id="report-status" role="status" aria-live="polite" aria-atomic="true"></p>
+      </div>
     </section>
   </main>
   <script src="{{ url_for('static', filename='js/dialogue.js') }}" defer></script> <!-- Loads the JavaScript for handling the dialogue page interactions -->

@@ -218,7 +218,7 @@ The active collection stores run-specific raw event and metadata records in the 
 
 ### Target raw-event design
 
-The run-specific tables, initializer, and raw-derived participant/room exports are implemented. The server buffers `human_verification_completed`, `study_started`, `consent_decided`, `screening_completed`, `instructions_completed`, `page_visit`, `room_paired`, `participant_ready`, `dialogue_started`, `message_sent`, `question_type_assigned`, `question_heat_rated`, `dialogue_completed`, `judgement_submitted`, `dialogue_continued`, `feedback_submitted`, and `study_completed` events in memory. It batch-saves the accumulated events at feedback; the later completion handoff closes any open page interval and saves `study_completed`. Repeated feedback and completion requests use opaque event IDs to avoid duplicate rows. Feedback and handoff events are written only to the run-specific raw event table.
+The run-specific tables, initializer, and raw-derived participant/room exports are implemented. The server buffers `human_verification_completed`, `study_started`, `consent_decided`, `screening_completed`, `instructions_completed`, `page_visit`, `room_paired`, `participant_ready`, `dialogue_started`, `message_sent`, `question_type_assigned`, `question_heat_rated`, `dialogue_report_recorded`, `dialogue_completed`, `judgement_submitted`, `dialogue_continued`, `feedback_submitted`, and `study_completed` events in memory. It batch-saves the accumulated events at feedback; the later completion handoff closes any open page interval and saves `study_completed`. Repeated feedback and completion requests use opaque event IDs to avoid duplicate rows. Feedback and handoff events are written only to the run-specific raw event table.
 
 - Each collection run has a raw event table and a metadata table named `raw_<run_id>` and `metadata_<run_id>`. For the first run, these are `raw_test` and `metadata_test`.
 - The raw table includes `event_id`, `study_run_id`, `participant_id`, `room_id`, `room_code`, `event_type`, `dialogue_number`, `turn_number`, `occurred_at`, `started_at`, `ended_at`, `duration_seconds`, and `event_data`. Fields that do not apply to an event are nullable. `study_run_id` is assigned by the table's default and is not sent by the server.
@@ -231,8 +231,56 @@ The run-specific tables, initializer, and raw-derived participant/room exports a
 - `room_paired` records both stable participant IDs, their assigned roles, the assigned `condition`, `room_id`, and generated `room_code`. `dialogue_started` records `started_at`, `dialogue_number`, and the claim, city ID, truth status, and interviewee participant ID. `message_sent` records the stable actor ID, role, message text, dialogue number, and turn number. `question_type_assigned` records the category and its target message `event_id`; `question_heat_rated` records the interviewee's 1–5 rating against that question. The interviewer cannot send another question, and cannot submit the dialogue judgement, until the rating is recorded. `dialogue_completed` and `judgement_submitted` carry intervals needed for their duration columns; `page_visit` intervals produce participant page-duration totals.
 - The metadata table stores the run ID, creation time, schema and protocol versions, application revision, and an immutable configuration snapshot. The snapshot includes the ordered city candidate IDs, display names, countries, and source path from `config/city_candidates.json`; the allocation method and condition names; and the source path and full text of every condition/role instruction variant. It also records dialogue/question counts, screening version and allowed question types, but never secrets or participant-level assignments.
 - The canonical `export-study` command derives participant and room CSV/JSON files from `raw_<run_id>`, not the legacy tables. The room-wide export remains one row per dialogue, with columns such as `interviewer_message_5`, `question_type_interviewer_message_5`, `question_heat_interviewer_message_5`, and `interviewee_message_5`; `dialogue_number` identifies which dialogue that row represents. Older runs without `question_heat_rated` events export an empty rating cell. Output headers use lowercase `snake_case`, including `prolific_id`, `interviewee_participant_id`, and `judgement`. The separate `export-study-tables` command writes the raw and metadata database tables directly as CSV and JSON.
-- Initialize a new run with `flask --app server init-study-run --run-id test --config config/study_test.json --protocol-version dialogue_v2`. The command validates the run ID, creates `raw_test` and `metadata_test`, and stores the immutable configuration snapshot, including the actual city list. Repeating it with matching configuration is safe; it refuses changed metadata or partial schemas. The explicit `--replace-existing` option deletes and recreates both tables, including all raw events; the development deployment uses this reset and must not be used once research data needs to be retained. Runs using `dialogue_v1` remain unchanged and export without heat ratings.
+- Initialize a new run with `flask --app server init-study-run --run-id test --config config/study_test.json --protocol-version dialogue_v3`. The command validates the run ID, creates `raw_test` and `metadata_test`, and stores the immutable configuration snapshot, including the actual city list. Repeating it with matching configuration is safe; it refuses changed metadata or partial schemas. The explicit `--replace-existing` option deletes and recreates both tables, including all raw events; the development deployment uses this reset and must not be used once research data needs to be retained. Runs using `dialogue_v1` remain unchanged and export without heat ratings. The `dialogue_v3` label documents the report-event contract for new runs; it is not an enforced runtime feature flag. Existing run metadata is not rewritten, and exports use explicit events rather than the protocol label.
 - Exports are written directly under `/var/lib/study2/exports/`, with a run ID and timestamp in each filename. The live SQLite database is `/var/lib/study2/study2.sqlite`; table names are inside that database file.
+
+### Dialogue inappropriate-content reports (`dialogue_v3`)
+
+`dialogue_report_recorded` records whether a participant reported inappropriate content
+in a particular dialogue. Its existing top-level raw columns have these meanings:
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `event_id` | string | Opaque server-generated unique event ID. |
+| `participant_id` | string | Server-issued stable ID of the participant whose report status is recorded. |
+| `room_id` | string | Server-issued opaque ID of that participant's room. |
+| `room_code` | string | Server-assigned code of that room. |
+| `dialogue_number` | integer | Server-assigned dialogue number within the room. |
+| `occurred_at` | UTC ISO 8601 timestamp | Server time when the report click or interviewer Continue is accepted. |
+| `event_data.report_inappropriate` | boolean | `true` for an accepted report click; explicit `false` at interviewer Continue if this participant has not reported. |
+| `event_data.role` | string | That participant's server-assigned role: `interviewer` or `interviewee`. |
+
+`event_data` contains exactly `report_inappropriate` and `role`; `turn_number` and
+interval fields do not apply. `study_run_id` still comes from the raw table default.
+A `true` event is buffered immediately on an accepted report-button click, not
+deferred until Continue. When the interviewer successfully selects Continue, the
+server buffers `false` separately for each participant who has not reported. It
+does not infer or record `false` for an unfinished or uncontinued dialogue. There is
+at most one event per participant per dialogue, and exactly one for each participant
+once that dialogue is continued: retries, double-clicks and concurrent requests do
+not duplicate the event or overwrite a recorded `true` with `false`.
+
+The event contains no report text, reason, additional external identifier, or new
+participant-identifying information. Identity, role, dialogue and time come from
+validated server state, not browser claims. Report status is private research data;
+the partner does not receive it, and it does not change feedback, truth disclosure,
+turn order, or condition behavior. The event stays in the existing in-memory
+`raw_events` buffer until normal feedback persistence. An accepted click is not an
+immediate durable write; restarting before persistence can lose it. No enhanced
+durability or top-level raw-table schema change is introduced.
+
+Each dialogue object in room JSON (including combined and per-room JSON exports) and
+each room CSV row adds `interviewer_report_inappropriate` and
+`interviewee_report_inappropriate`. Each is a nullable boolean for the named
+participant: `true` means an explicit report event, `false` means an explicit
+no-report event at accepted Continue. CSV writes these as `True` / `False`.
+The export matches explicit events by room ID/code, dialogue number and the stable
+participant identity from `room_paired`; a supplied role label alone is insufficient.
+Without a matching boolean event, JSON contains `null` and CSV a blank cell, never
+an inferred `false`. This includes legacy runs without report events and incomplete
+sessions; a recorded `true` can still be exported for an uncontinued dialogue if its
+buffer was persisted through normal feedback. Raw/metadata table exports keep their
+existing columns and retain report values inside `event_data`.
 
 ### Future configurability roadmap
 
@@ -367,7 +415,7 @@ Use this runbook for routine collection/export operations.
 1. Initialize run tables (once per run ID).
 
 ```sh
-ssh root@157.90.127.76 "cd /var/www/study2 && sudo -u www-data env TURNSTILE_ENABLED=true STUDY_RUN_ID=test STUDY_DATABASE_URL=sqlite:////var/lib/study2/study2.sqlite .venv/bin/flask --app server init-study-run --run-id test --config config/study_test.json --protocol-version dialogue_v2"
+ssh root@157.90.127.76 "cd /var/www/study2 && sudo -u www-data env TURNSTILE_ENABLED=true STUDY_RUN_ID=test STUDY_DATABASE_URL=sqlite:////var/lib/study2/study2.sqlite .venv/bin/flask --app server init-study-run --run-id test --config config/study_test.json --protocol-version dialogue_v3"
 ```
 
 2. Verify run tables exist.

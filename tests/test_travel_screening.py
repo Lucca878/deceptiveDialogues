@@ -102,9 +102,10 @@ class TravelScreeningTests(unittest.TestCase):
             ("POST", "/api/rooms/ROOM01/messages"),
             ("GET", "/api/rooms/ROOM01/messages?room_participant_id=test"),
             ("POST", "/api/rooms/ROOM01/typing"),
+            ("POST", "/api/rooms/ROOM01/report-inappropriate"),
         ):
             with self.subTest(method=method, path=path):
-                response = self.client.open(path, method=method, json={"room_participant_id": "test", "text": "Hello"})
+                response = self.client.open(path, method=method, json={"room_participant_id": "test", "text": "Hello", "dialogue_number": 1})
                 self.assertEqual(response.status_code, 403)
                 self.assertIn("error", response.get_json())
         self.assertEqual(server.rooms, {})
@@ -420,10 +421,12 @@ class TravelScreeningTests(unittest.TestCase):
         self.assertEqual(assigned_category.status_code, 200)
         for client, pid in ((first, "first"), (second, "second")):
             received = client.get(f"/api/rooms/ROOM01/messages?room_participant_id={pid}").get_json()
-            expected_keys = {"messages", "partner_typing", "can_send", "question_number", "question_turns_ended", "dialogue_complete", "seconds_remaining", "transition_complete", "dialogue_number"}
+            expected_keys = {"messages", "partner_typing", "can_send", "question_number", "question_turns_ended", "dialogue_complete", "seconds_remaining", "transition_complete", "dialogue_number", "report_inappropriate", "report_available"}
             if pid == interviewer_id:
                 expected_keys.add("judgement_available")
             self.assertEqual(set(received), expected_keys)
+            self.assertIs(received["report_inappropriate"], False)
+            self.assertIs(received["report_available"], True)
             self.assertEqual(received["dialogue_number"], 1)
             self.assertIsNone(received["seconds_remaining"])
             self.assertFalse(received["transition_complete"])
@@ -441,6 +444,7 @@ class TravelScreeningTests(unittest.TestCase):
         self.assertEqual(first.post("/api/rooms/ROOM01/messages", json={"room_participant_id": "first", "text": "Blocked"}).status_code, 403)
         self.assertEqual(first.get("/api/rooms/ROOM01/messages?room_participant_id=first").status_code, 403)
         self.assertEqual(first.post("/api/rooms/ROOM01/typing", json={"room_participant_id": "first"}).status_code, 403)
+        self.assertEqual(first.post("/api/rooms/ROOM01/report-inappropriate", json={"room_participant_id": "first", "dialogue_number": 1}).status_code, 403)
         self.assert_redirect(first.post("/travel-cities", data=self.answers(6, "3")), "/instructions")
         replacement_id, _ = self.retained(first)
         self.assertNotEqual(replacement_id, first_id)
