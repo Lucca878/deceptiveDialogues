@@ -106,6 +106,7 @@ if (
 
   function renderReportControls(): void {
     reportControls.hidden = !reportState.available;
+    reportButton.hidden = reportState.recorded;
     reportButton.disabled = !reportState.available || reportState.pending || reportState.recorded;
     const status = reportState.recorded ? "Report recorded." : reportState.status;
     // Avoid re-announcing an unchanged status on every poll.
