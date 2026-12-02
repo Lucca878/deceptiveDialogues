@@ -356,6 +356,7 @@ h1 {
 }
 
 .matching-ring--animated {
+  /* Shared by matching, readiness, phase waiting and dialogue transitions. */
   /* Turn the ring around its vertical axis so it narrows into an oval like a spinning disk. */
   animation: matching-disk-spin 2.4s linear infinite;
 }
@@ -520,6 +521,60 @@ h1 {
 
 .travel-field {
   min-width: 0;
+}
+
+.study-phase-choices {
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+.study-phase-choices > legend {
+  width: 100%;
+  padding: 0;
+}
+
+.study-phase-options {
+  display: grid;
+  gap: 0.65rem;
+}
+
+.study-phase-option {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: center;
+  gap: 0.75rem;
+  min-height: 2.9rem;
+  padding: 0.75rem 1rem;
+  border: 1px solid #b9c1cb;
+  border-radius: 0.5rem;
+  background: var(--surface);
+  cursor: pointer;
+  overflow-wrap: anywhere;
+}
+
+.study-phase-option input {
+  width: 1.1rem;
+  height: 1.1rem;
+  margin: 0;
+  accent-color: var(--ink);
+}
+
+.study-phase-option:has(input:checked) {
+  border-color: var(--ink);
+  background: var(--paper);
+  font-weight: 500;
+}
+
+.study-phase-option:has(input:focus-visible) {
+  outline: 3px solid var(--button);
+  outline-offset: 3px;
+}
+
+.study-phase-option:has(input:disabled) {
+  opacity: 0.65;
+  cursor: default;
 }
 
 .travel-field > label,

@@ -412,12 +412,18 @@ to the runtime and fresh-run initializer:
 	`feedback.<condition>`. Defaults allow feedback only in the feedback condition's
 	training phase. Correctness is delivered only to the interviewer after judgement
 	when both switches allow it, never to the control participant or interviewee.
-- `attention_check.prompt` edits the question. `attention_check.distractor_city_ids`
-	edits the dropdown pool and must list at least two unique IDs from
+- `attention_check.prompt` is configurable nonempty text, currently exactly
+	“Which city was the last conversation about?”.
+	`attention_check.distractor_city_ids` configures the multiple-choice distractor
+	pool and must list at least **five unique** IDs from
 	[config/city_candidates.json](config/city_candidates.json). The default lists all
-	**20** screening cities. The server adds the actual final claim's city, deduplicates
-	it so it occurs exactly once even when already in the pool, and shuffles options.
-	A custom pool omitting the correct city therefore gains that city for the check.
+	**20** screening cities. Five pool IDs guarantee four distractors even if the
+	correct city belongs to the pool. For each enabled check, the server excludes
+	the actual final claim's city from the pool, randomly samples **four distinct**
+	distractors without replacement, adds the correct city exactly once, and shuffles
+	the final **five** options. Sampling happens once per gate; both roles see the
+	same saved options in the same order, unchanged by refreshes, polling or retries.
+	A custom pool omitting the correct city still produces exactly five options.
 
 The first announcement appears within role instructions; both participants acknowledge
 it with their existing **I'm ready** click, without an additional page.
@@ -436,6 +442,15 @@ material edits require a **fresh run ID** and `dialogue_v6` initialization; do n
 migrate/relabel an old run or reset retained data. No deployment/reset is part of
 this change. [deploy.sh](deploy.sh) names `dialogue_v6` but still uses a destructive
 development reset; never use that reset for retained data.
+
+The revised prompt and five-option sampling do not change event types, raw fields,
+field meanings, timing, identity or export columns. `RAW_TABLE_SCHEMA_VERSION`
+remains **1** and the protocol remains `dialogue_v6`; no additional version bump
+is needed for this wording/choice-cardinality change. Earlier runs retain their
+original prompt/pool snapshots and recorded answers; fresh runs snapshot the new
+prompt/pool and display five choices. Changed configuration hashes prevent reuse
+of an existing run ID with the revised configuration. The existing raw/export
+contract does not record the displayed option list or its order.
 
 #### Raw event fields
 

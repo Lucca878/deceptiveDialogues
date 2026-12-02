@@ -8,30 +8,33 @@
 </head>
 <body>
   <main class="travel-page">
-    <section class="travel-card role-instructions-card{% if submitted %} role-instructions-card--waiting{% endif %}" id="study-phase" aria-labelledby="study-phase-title" data-phase-id="{{ phase_id }}" data-stage="{{ stage }}">
-      <h1 id="study-phase-title">{% if submitted %}Waiting for your partner{% elif stage == 'attention_check' %}A question about the conversation{% else %}The next conversations{% endif %}</h1>
+    <section class="travel-card role-instructions-card{% if submitted %} role-instructions-card--waiting{% endif %}" id="study-phase" aria-labelledby="{% if submitted %}study-phase-title{% elif stage == 'attention_check' %}study-phase-prompt{% else %}study-phase-text{% endif %}" data-phase-id="{{ phase_id }}" data-stage="{{ stage }}">
       {% if submitted %}
+      <h1 id="study-phase-title">Waiting for your partner</h1>
       <div class="matching-progress role-instructions-waiting__progress">
-        <div class="matching-ring" aria-hidden="true"></div>
+        <div class="matching-ring matching-ring--animated" id="study-phase-ring" aria-hidden="true"></div>
+        <button class="matching-motion-toggle" id="study-phase-motion-toggle" type="button" aria-pressed="false" aria-controls="study-phase-ring">Pause animation</button>
       </div>
       <p class="travel-lead" role="status" aria-live="polite">Please keep this page open while you are waiting.</p>
       {% else %}
       {% if stage == 'announcement' %}
-      <p class="travel-lead">{{ phase_text }}</p>
+      <p class="travel-lead" id="study-phase-text">{{ phase_text }}</p>
       {% endif %}
       <form class="travel-fields" id="study-phase-form" method="post" action="{{ url_for('study_phase') }}">
         <input type="hidden" name="phase_id" value="{{ phase_id }}">
         <input type="hidden" name="stage" value="{{ stage }}">
         {% if stage == 'attention_check' %}
-        <div class="travel-field">
-          <label for="city-id">{{ prompt }}</label>
-          <select id="city-id" name="city_id" required{% if error %} aria-invalid="true" aria-describedby="study-phase-error"{% endif %}>
-            <option value="" selected>Select a city</option>
+        <fieldset class="study-phase-choices">
+          <legend class="travel-lead" id="study-phase-prompt">{{ prompt }}</legend>
+          <div class="study-phase-options">
             {% for option in options %}
-            <option value="{{ option.id }}">{{ option.name }}</option>
+            <label class="study-phase-option" for="city-id-{{ loop.index }}">
+              <input type="radio" id="city-id-{{ loop.index }}" name="city_id" value="{{ option.id }}" required{% if error %} aria-invalid="true" aria-describedby="study-phase-error"{% endif %}>
+              <span>{{ option.name }}</span>
+            </label>
             {% endfor %}
-          </select>
-        </div>
+          </div>
+        </fieldset>
         {% endif %}
         <div class="role-instructions-actions">
           <button class="button travel-primary" type="submit">Continue</button>

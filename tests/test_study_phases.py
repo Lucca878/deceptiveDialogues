@@ -3,6 +3,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
+from html.parser import HTMLParser
 from threading import Barrier
 import unittest
 from unittest.mock import patch
@@ -14,6 +15,30 @@ import server
 from app.database import db
 from screening_fixtures import assert_initial_phase_acknowledged
 import test_role_readiness as readiness
+
+
+class StudyPhaseMarkup(HTMLParser):
+    """Inspect rendered form structure without depending on whitespace or CSS."""
+
+    def __init__(self, html):
+        super().__init__()
+        self.elements = []
+        self.stack = []
+        self.legend_text = []
+        self.feed(html)
+
+    def handle_starttag(self, tag, attrs):
+        self.elements.append((tag, dict(attrs), tuple(self.stack)))
+        if tag not in {"input", "meta", "link", "br", "hr", "img"}:
+            self.stack.append(tag)
+
+    def handle_endtag(self, tag):
+        if tag in self.stack:
+            del self.stack[len(self.stack) - 1 - self.stack[::-1].index(tag):]
+
+    def handle_data(self, data):
+        if "legend" in self.stack:
+            self.legend_text.append(data)
 
 
 class StudyPhaseTests(unittest.TestCase):
@@ -34,10 +59,15 @@ class StudyPhaseTests(unittest.TestCase):
             ("server.monotonic", {"side_effect": lambda: self.now}),
             ("server._timeout_now", {"side_effect": lambda: self.now}),
             ("server.choice", {"side_effect": lambda values: values[0]}),
+            ("server.sample", {"side_effect": lambda values, count: list(values)[:count]}),
             ("server.shuffle", {"side_effect": lambda values: None}),
         ):
             replacement = patch(target, **options)
-            replacement.start()
+            mocked = replacement.start()
+            if target == "server.sample":
+                self.sample = mocked
+            elif target == "server.shuffle":
+                self.shuffle = mocked
             self.addCleanup(replacement.stop)
         self.configuration = server.STUDY_CONFIGURATION
 
@@ -84,6 +114,10 @@ class StudyPhaseTests(unittest.TestCase):
         gate = self.room["phase_gate"]
         self.assertEqual(gate["stage"], "announcement")
         self.assertGreater(gate["phase_index"], 1)
+        for client in (self.first, self.second):
+            page = client.get("/study-phase")
+            self.assertNotIn(b"The next conversations", page.data)
+            self.assertNotIn(b"A question about the conversation", page.data)
         self.assertEqual(self.submit(self.first, gate).location, "/study-phase")
         waiting = self.first.get("/study-phase")
         self.assertIn(b"Waiting for your partner", waiting.data)
@@ -145,10 +179,12 @@ class StudyPhaseTests(unittest.TestCase):
         last_claim = self.room["dialogues"][-1]
         self.assertEqual(gate["correct_city_id"], last_claim["city_id"])
         option_ids = [option["id"] for option in gate["options"]]
+        self.assertEqual(len(option_ids), 5)
+        self.assertEqual(len(set(option_ids)), 5)
         self.assertEqual(option_ids.count(last_claim["city_id"]), 1)
-        self.assertEqual(set(option_ids), {
-            last_claim["city_id"], *self.configuration["attention_check"]["distractor_city_ids"],
-        })
+        distractors = set(option_ids) - {last_claim["city_id"]}
+        self.assertEqual(len(distractors), 4)
+        self.assertTrue(distractors <= set(self.configuration["attention_check"]["distractor_city_ids"]))
         wrong = next(city for city in option_ids if city != last_claim["city_id"])
         for client in (self.first, self.second):
             response = client.get("/study-phase")
@@ -389,13 +425,101 @@ class StudyPhaseTests(unittest.TestCase):
         self.assertEqual(len(self.events("dialogue_started")), 1)
         self.assertEqual(len(self.events("phase_started")), 1)
 
-    def prepare_check(self):
+    def prepare_check(self, correct_in_pool=None):
         self.configuration["questions_per_dialogue"] = 1
         self.configuration["phases"][0]["dialogue_count"] = 1
         self.configuration["phases"][1]["dialogue_count"] = 7
         self.start_pair()
+        if correct_in_pool is not None:
+            self.assertEqual(self.first.get("/dialogue").status_code, 200)
+            correct = self.room["current_claim"]["city_id"]
+            others = [city for city in self.configuration["attention_check"]["distractor_city_ids"]
+                      if city != correct][:6]
+            self.configuration["attention_check"]["distractor_city_ids"] = (
+                [correct, *others] if correct_in_pool else others
+            )
+        # Ignore the separate screening/claim samples; only the gate should sample now.
+        self.sample.reset_mock()
+        self.shuffle.reset_mock()
+        if correct_in_pool is not None:
+            # Exercise a known shuffled order, rather than asserting random lists differ.
+            self.shuffle.side_effect = lambda options: options.reverse()
         self.finish_dialogue()
         return self.room["phase_gate"]
+
+    def assert_sampled_check_stays_stable(self, correct_in_pool):
+        gate = self.prepare_check(correct_in_pool=correct_in_pool)
+        correct = gate["correct_city_id"]
+        pool = self.configuration["attention_check"]["distractor_city_ids"]
+        eligible = [city for city in pool if city != correct]
+        self.assertEqual(correct in pool, correct_in_pool)
+        self.sample.assert_called_once_with(eligible, 4)
+        options = deepcopy(gate["options"])
+        option_ids = [option["id"] for option in options]
+        self.assertEqual(option_ids, list(reversed([correct, *eligible[:4]])))
+        self.shuffle.assert_called_once_with(gate["options"])
+        self.assertEqual(len(set(option_ids)), 5)
+        names = {city_id: name for city_id, name, _ in server.CANDIDATE_CITIES}
+        self.assertEqual(options, [{"id": city, "name": names[city]} for city in option_ids])
+        for role, (client, _) in self.roles.items():
+            for refresh in range(2):
+                with self.subTest(role=role, refresh=refresh):
+                    page = client.get("/study-phase")
+                    self.assertEqual(page.status_code, 200)
+                    markup = StudyPhaseMarkup(page.get_data(as_text=True))
+                    radios = [(attrs, parents) for tag, attrs, parents in markup.elements
+                              if tag == "input" and attrs.get("type") == "radio"]
+                    self.assertEqual([attrs.get("value") for attrs, _ in radios], option_ids)
+                    legends = [parents for tag, _, parents in markup.elements if tag == "legend"]
+                    self.assertEqual(len(legends), 1)
+                    self.assertIn("fieldset", legends[0])
+                    self.assertEqual("".join(markup.legend_text).strip(),
+                                     "Which city was the last conversation about?")
+                    self.assertEqual(self.configuration["attention_check"]["prompt"],
+                                     "Which city was the last conversation about?")
+                    for attrs, parents in radios:
+                        self.assertEqual(attrs.get("name"), "city_id")
+                        self.assertIn("required", attrs)
+                        self.assertIn("fieldset", parents)
+                    self.assertFalse(any(tag == "select" for tag, _, _ in markup.elements))
+                    self.assertNotIn(b"A question about the conversation", page.data)
+                    self.assertNotIn(b"The next conversations", page.data)
+                    self.assertEqual(client.get("/api/study-phase", query_string={
+                        "phase_id": gate["phase_id"], "stage": gate["stage"],
+                    }).get_json(), {"next_url": None})
+                    self.assertIs(self.room["phase_gate"], gate)
+                    self.assertEqual(gate["options"], options)
+        # A configured but unsampled city is just as invalid as an unknown city.
+        unsampled = next(city for city in eligible if city not in option_ids)
+        rejected = self.submit(self.first, gate, unsampled, visit=False)
+        self.assertEqual(rejected.status_code, 400)
+        rejected_markup = StudyPhaseMarkup(rejected.get_data(as_text=True))
+        self.assertEqual([attrs["value"] for tag, attrs, _ in rejected_markup.elements
+                          if tag == "input" and attrs.get("type") == "radio"], option_ids)
+        self.assertEqual(gate["submissions"], {})
+        self.assertEqual(self.events("attention_check_submitted"), [])
+        self.assertEqual(self.submit(self.first, gate, correct, visit=False).status_code, 302)
+        accepted = deepcopy(self.events("attention_check_submitted"))
+        self.assertEqual(self.first.get("/study-phase").status_code, 200)
+        self.assertEqual(self.submit(self.first, gate, correct, visit=False).status_code, 302)
+        self.assertEqual(self.submit(self.first, gate, eligible[0], visit=False).status_code, 409)
+        self.assertEqual(self.events("attention_check_submitted"), accepted)
+        self.assertEqual(self.submit(self.second, gate, correct, visit=False).status_code, 302)
+        accepted = deepcopy(self.events("attention_check_submitted"))
+        self.assertEqual(self.submit(self.first, gate, correct, visit=False).status_code, 302)
+        self.assertEqual(self.submit(self.second, gate, correct, visit=False).status_code, 302)
+        self.assertEqual(self.events("attention_check_submitted"), accepted)
+        self.assertEqual(len(accepted), 2)
+        self.assertEqual(gate["options"], options)
+        self.assertIs(self.room["phase_gate_history"][(gate["phase_id"], gate["stage"])], gate)
+        self.sample.assert_called_once_with(eligible, 4)
+        self.shuffle.assert_called_once_with(gate["options"])
+
+    def test_check_samples_four_distractors_when_correct_city_is_in_pool(self):
+        self.assert_sampled_check_stays_stable(correct_in_pool=True)
+
+    def test_check_samples_four_distractors_when_correct_city_is_outside_pool(self):
+        self.assert_sampled_check_stays_stable(correct_in_pool=False)
 
     def prepare_announcement(self):
         self.prepare_check()

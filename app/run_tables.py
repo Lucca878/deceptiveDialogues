@@ -367,12 +367,13 @@ def load_study_configuration(path: Path) -> dict[str, Any]:
         raise click.ClickException("attention_check.prompt must be non-empty text.")
     distractors = attention.get("distractor_city_ids")
     city_ids = {city_id for city_id, _, _ in CANDIDATE_CITIES}
+    # Five pool cities leave four distinct distractors even when the correct city is in the pool.
     if (
-        not isinstance(distractors, list) or len(distractors) < 2
+        not isinstance(distractors, list) or len(distractors) < 5
         or any(not isinstance(city_id, str) or city_id not in city_ids for city_id in distractors)
         or len(set(distractors)) != len(distractors)
     ):
-        raise click.ClickException("attention_check.distractor_city_ids must contain at least two unique configured city ids.")
+        raise click.ClickException("attention_check.distractor_city_ids must contain at least five unique configured city ids.")
 
     participant_materials = value.get("participant_materials")
     if participant_materials is not None:

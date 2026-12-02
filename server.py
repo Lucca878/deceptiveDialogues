@@ -1018,9 +1018,13 @@ def _sync_study_phase(room, code):
             # Use the actual completed claim, never a client answer or a reconstructed sample.
             last_claim = next(claim for claim in room["dialogues"] if claim["dialogue_number"] == boundary)
             gate["correct_city_id"] = last_claim["city_id"]
-            city_ids = list(dict.fromkeys([
-                last_claim["city_id"], *STUDY_CONFIGURATION["attention_check"]["distractor_city_ids"],
-            ]))
+            # Deduplicate and exclude the correct city so sampling yields four distinct distractors.
+            distractor_city_ids = [
+                city_id for city_id in dict.fromkeys(STUDY_CONFIGURATION["attention_check"]["distractor_city_ids"])
+                if city_id != last_claim["city_id"]
+            ]
+            # Sample once per gate; its saved options keep both participants and retries consistent.
+            city_ids = [last_claim["city_id"], *sample(distractor_city_ids, 4)]
             names = {city_id: name for city_id, name, _ in CANDIDATE_CITIES}
             gate["options"] = [{"id": city_id, "name": names[city_id]} for city_id in city_ids]
             shuffle(gate["options"])

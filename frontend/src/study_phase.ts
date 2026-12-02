@@ -23,6 +23,29 @@ const controller = new AbortController();
 let stopped = false;
 let timer: number | undefined;
 
+// Use the same decorative animation and pause control as matching/readiness.
+if (!form) {
+  const ring = getElement<HTMLDivElement>("#study-phase-ring");
+  const motionToggle = getElement<HTMLButtonElement>("#study-phase-motion-toggle");
+  const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)");
+  let animationPaused = false;
+
+  function updateWaitingAnimation(): void {
+    ring.classList.toggle("matching-ring--animated", !animationPaused && !reducedMotion.matches);
+    motionToggle.hidden = reducedMotion.matches;
+    motionToggle.disabled = reducedMotion.matches;
+    motionToggle.setAttribute("aria-pressed", String(animationPaused));
+    motionToggle.textContent = animationPaused ? "Resume animation" : "Pause animation";
+  }
+
+  motionToggle.addEventListener("click", () => {
+    animationPaused = !animationPaused;
+    updateWaitingAnimation();
+  });
+  reducedMotion.addEventListener("change", updateWaitingAnimation);
+  updateWaitingAnimation();
+}
+
 function stopPolling(): void {
   stopped = true;
   window.clearTimeout(timer);
@@ -44,7 +67,7 @@ window.addEventListener("pagehide", stopPolling);
 // Avoid automatic navigation destroying a console helper during a phase boundary.
 window.addEventListener("study-test-takeover", (event) => {
   stopPolling();
-  form?.querySelectorAll<HTMLButtonElement | HTMLSelectElement>("button, select")
+  form?.querySelectorAll<HTMLButtonElement | HTMLSelectElement | HTMLInputElement>('button, select, input[type="radio"]')
     .forEach((control) => { control.disabled = true; });
   event.preventDefault();
 });

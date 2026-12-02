@@ -34,7 +34,7 @@
     }
   ],
   "attention_check": {
-    "prompt": "Which city was mentioned in the claim in the dialogue you just completed?",
+    "prompt": "Which city was the last conversation about?",
     "distractor_city_ids": [
       "liverpool", "bristol", "leicester", "coventry", "wakefield",
       "nottingham", "newcastle-upon-tyne", "doncaster", "milton-keynes", "salford",

@@ -164,15 +164,18 @@ class RunTableInitializationTests(unittest.TestCase):
                 self.assertTrue(instruction["text"])
 
         # Persisting the loaded config stores the same candidate snapshot in metadata.
-        initialize_study_run(self.engine, "test", loaded, "dialogue_v4")
+        initialize_study_run(self.engine, "test", loaded, "dialogue_v6")
+        _, _, metadata = _run_tables("test")
         with self.engine.connect() as connection:
-            saved_configuration = json.loads(connection.execute(text(
-                "SELECT configuration FROM metadata_test WHERE study_run_id = 'test'"
-            )).scalar_one())
+            saved = connection.execute(select(metadata)).mappings().one()
+        saved_configuration = saved["configuration"]
+        self.assertEqual(saved["protocol_version"], "dialogue_v6")
+        self.assertEqual(saved["schema_version"], 1)
         self.assertEqual(saved_configuration["candidate_cities"], expected_cities)
         self.assertEqual(saved_configuration["condition_allocation"], loaded["condition_allocation"])
         self.assertEqual(saved_configuration["phases"], loaded["phases"])
         self.assertEqual(saved_configuration["attention_check"], loaded["attention_check"])
+        self.assertEqual(loaded["attention_check"]["prompt"], "Which city was the last conversation about?")
         self.assertEqual(saved_configuration["participant_materials"]["study_phase"], materials["study_phase"])
         self.assertEqual([phase["dialogue_count"] for phase in loaded["phases"]], [2, 6, 2])
         self.assertEqual([phase["feedback"] for phase in loaded["phases"]], [
@@ -305,10 +308,15 @@ class RunTableInitializationTests(unittest.TestCase):
 
     def test_attention_distractors_and_condition_feedback_are_strictly_validated(self):
         original = json.loads(Path("config/study_test.json").read_text())
+        valid_ids = original["attention_check"]["distractor_city_ids"][:5]
         invalid = [None, [], {}, {"prompt": "", "distractor_city_ids": ["bristol", "derby"]}]
+        invalid.extend({"prompt": "City?", "distractor_city_ids": valid_ids[:count]}
+                       for count in range(5))
         invalid.extend({"prompt": "City?", "distractor_city_ids": cities} for cities in (
             None, "bristol", [], ["bristol"], ["bristol", "bristol"],
             ["bristol", "unknown"], ["bristol", True], ["bristol", []],
+            [*valid_ids, valid_ids[0]],
+            [*valid_ids[:-1], "unknown"], [*valid_ids[:-1], True], [*valid_ids[:-1], []],
         ))
         for attention in invalid:
             with self.subTest(attention=attention), self.assertRaisesRegex(click.ClickException, "attention_check"):
@@ -318,6 +326,13 @@ class RunTableInitializationTests(unittest.TestCase):
             value["condition_allocation"]["conditions"]["control"]["feedback_enabled"] = enabled
             with self.subTest(enabled=enabled), self.assertRaisesRegex(click.ClickException, "feedback_enabled"):
                 self.load_configuration(value)
+
+    def test_attention_pool_accepts_exactly_five_unique_configured_city_ids(self):
+        value = json.loads(Path("config/study_test.json").read_text())
+        value["attention_check"]["distractor_city_ids"] = value["attention_check"]["distractor_city_ids"][:5]
+        loaded = self.load_configuration(value)
+        self.assertEqual(len(set(loaded["attention_check"]["distractor_city_ids"])), 5)
+        self.assertEqual(loaded["attention_check"], value["attention_check"])
 
     def test_timeout_configuration_rejects_unknown_shapes_and_non_integer_durations(self):
         value = json.loads(Path("config/study_test.json").read_text())
