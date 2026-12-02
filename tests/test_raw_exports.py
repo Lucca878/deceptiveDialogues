@@ -13,7 +13,7 @@ from sqlalchemy import MetaData, Table, create_engine, select
 import server
 from app.database import db
 from app.raw_exports import PARTICIPANT_COLUMNS, _room_columns, export_raw_study, export_run_tables
-from app.run_tables import initialize_study_run, insert_raw_events, persist_unfinished_raw_events
+from app.run_tables import STUDY_PROTOCOL_VERSION, initialize_study_run, insert_raw_events, persist_unfinished_raw_events
 from city_candidates import CANDIDATE_CITIES
 
 
@@ -705,6 +705,74 @@ class RawEventExportTests(unittest.TestCase):
             for field in ("study_phase_duration_seconds", "phase_announcement_duration_seconds", "attention_check_duration_seconds"):
                 self.assertIsNone(participant[field])
                 self.assertEqual(participants[participant["participant_id"]][field], "")
+
+    def test_partial_final_export_preserves_early_check_before_later_phase_completion(self):
+        # A separate v7 run contains only events closed at the interviewee's early handoff.
+        initialize_study_run(self.engine, "final", {"dialogue_count": 10}, STUDY_PROTOCOL_VERSION)
+        facts = {"phase_id": "final", "phase_index": 3, "feedback_enabled": False}
+        early = [event for event in self.events if event["event_type"] in {"room_paired", "study_started"}]
+        early += [
+            self.phase_event("final-start", "phase_started", number=9, event_data=facts,
+                             occurred_at="2026-01-01T10:11:00+00:00"),
+            self.phase_event("final-claim", "dialogue_started", "participant-interviewee", number=10,
+                             started_at="2026-01-01T10:12:00+00:00", occurred_at=None,
+                             event_data={**facts, "questions_per_dialogue": 1, "city_id": "bristol",
+                                         "claim": "I visited Bristol.", "ground_truth": False}),
+            self.phase_event("early-check", "attention_check_submitted", "participant-interviewee", number=10,
+                             occurred_at="2026-01-01T10:12:10+00:00", started_at="2026-01-01T10:12:07+00:00",
+                             ended_at="2026-01-01T10:12:10+00:00", duration_seconds=3.0,
+                             event_data={"phase_id": "final", "phase_index": 3, "role": "interviewee",
+                                         "selected_city_id": "derby", "correct_city_id": "bristol", "correct": False}),
+            self.phase_event("early-feedback", "feedback_submitted", "participant-interviewee", number=10,
+                             occurred_at="2026-01-01T10:12:20+00:00", event_data={"strategy": "Recall locations"}),
+        ]
+        late = [
+            self.phase_event("late-phase-end", "phase_completed", number=10, event_data=facts,
+                             occurred_at="2026-01-01T10:13:00+00:00"),
+            self.phase_event("late-check", "attention_check_submitted", "participant-interviewer", number=10,
+                             occurred_at="2026-01-01T10:13:05+00:00", started_at="2026-01-01T10:13:00+00:00",
+                             ended_at="2026-01-01T10:13:05+00:00", duration_seconds=5.0,
+                             event_data={"phase_id": "final", "phase_index": 3, "role": "interviewer",
+                                         "selected_city_id": "bristol", "correct_city_id": "bristol", "correct": True}),
+        ]
+        for label, added in (("partial", early), ("later", late)):
+            with self.subTest(snapshot=label), self.engine.begin() as connection:
+                insert_raw_events(connection, "final", added)
+            with tempfile.TemporaryDirectory() as directory, server.app.app_context():
+                output = Path(directory)
+                export_raw_study(output, "final", self.engine)
+                export_run_tables(output, "final", self.engine)
+                complete = json.loads(next(output.glob("complete_final_*.json")).read_text())
+                room = complete["rooms"][0]
+                dialogue = room["dialogues"][0]
+                self.assertEqual(dialogue["dialogue_number"], 10)
+                self.assertEqual(dialogue["phase_id"], "final")
+                self.assertIsNone(dialogue["judgement"])
+                self.assertEqual(dialogue["attention_checks"][0]["selected_city_id"], "derby")
+                self.assertIs(dialogue["attention_checks"][0]["correct"], False)
+                self.assertEqual(len(dialogue["attention_checks"]), 1 if label == "partial" else 2)
+                participants = {item["participant_id"]: item for item in complete["participants"]}
+                self.assertEqual(participants["participant-interviewee"]["attention_check_duration_seconds"], 3.0)
+                self.assertEqual(participants["participant-interviewee"]["strategy"], "Recall locations")
+                with next(output.glob("rooms_final_*.csv")).open(encoding="utf-8-sig", newline="") as source:
+                    row = next(csv.DictReader(source))
+                self.assertEqual(row["interviewee_attention_check_selected_city_id"], "derby")
+                self.assertEqual(row["interviewee_attention_check_duration_seconds"], "3.0")
+                raw = json.loads((output / "raw_final.json").read_text())
+                identifiers = [event["event_id"] for event in raw]
+                self.assertEqual(len(set(identifiers)), len(identifiers))
+                if label == "partial":
+                    self.assertFalse(any(event["event_type"] == "phase_completed" for event in raw))
+                    self.assertEqual(row["interviewer_attention_check_selected_city_id"], "")
+                    self.assertEqual(participants["participant-interviewer"]["attention_checks"], [])
+                    self.assertIsNone(participants["participant-interviewer"]["attention_check_duration_seconds"])
+                else:
+                    self.assertLess(identifiers.index("early-check"), identifiers.index("late-phase-end"))
+                    self.assertEqual(row["interviewer_attention_check_selected_city_id"], "bristol")
+                    self.assertEqual(participants["participant-interviewer"]["attention_check_duration_seconds"], 5.0)
+                metadata = json.loads((output / "metadata_final.json").read_text())[0]
+                self.assertEqual(metadata["protocol_version"], "dialogue_v7")
+                self.assertEqual(metadata["schema_version"], 1)
 
     def test_dynamic_question_columns_keep_observed_turns_and_use_recorded_not_runtime_n(self):
         events = self.phase_fixture()

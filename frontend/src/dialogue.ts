@@ -536,10 +536,10 @@ if (
       }>(response);
       if (!data) return;
       if (!response.ok) throw new Error(data.error ?? "Could not load messages."); // Throw an error if the response is not OK
-      // Phase navigation takes precedence over completion and all ordinary dialogue fields.
-      if (data.next_url === "/study-phase") {
+      // Server-directed phase/completion navigation takes precedence over maze and countdown rendering.
+      if (data.next_url === "/study-phase" || data.next_url === "/feedback") {
         stopActivity();
-        window.location.replace("/study-phase");
+        window.location.replace(data.next_url);
         return;
       }
       const reportDialogueNumber = Number.isInteger(data.dialogue_number) && data.dialogue_number! > 0
@@ -791,7 +791,7 @@ if (
               continueButton.focus();
             }
           } else {
-            // Control receives no correctness; hide the result and start the same shared countdown immediately.
+            // Control receives no correctness; hide the result and ask the server for the next step immediately.
             judgementStatus.textContent = "";
             judgementStatus.hidden = true;
             judgementFields.hidden = true;
@@ -819,10 +819,15 @@ if (
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ room_participant_id: activeRoomParticipantId }),
       }); // Ask the server to advance the room after this judgement.
-      const data = await readApiResponse<{ error?: string }>(response);
+      const data = await readApiResponse<{ error?: string; next_url?: string | null }>(response);
       if (!data) return;
       if (!response.ok) throw new Error(data.error ?? "Could not continue to the next claim.");
-      // Keep both participants on this page so polling can show the shared countdown.
+      if (data.next_url === "/study-phase" || data.next_url === "/feedback") {
+        stopActivity();
+        window.location.replace(data.next_url);
+        return;
+      }
+      // Earlier Continue responses stay on this page so polling can show the shared countdown.
     } catch (error) {
       if (stopped) return;
       continueButton.disabled = false; // Allow a retry if the server could not advance the room.

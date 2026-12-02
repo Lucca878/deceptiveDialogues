@@ -29,6 +29,7 @@ from city_candidates import CANDIDATE_CITIES, CANDIDATE_CITIES_SOURCE
 
 RUN_ID_PATTERN = re.compile(r"^[a-z][a-z0-9_]{0,31}$")
 RAW_TABLE_SCHEMA_VERSION = 1
+STUDY_PROTOCOL_VERSION = "dialogue_v7"
 
 
 def _table_names(run_id: str) -> tuple[str, str]:
@@ -410,7 +411,7 @@ def register_run_table_commands(app: Flask) -> None:
     @app.cli.command("init-study-run")
     @click.option("--run-id", required=True, help="Lowercase table suffix, for example test.")
     @click.option("--config", "config_path", type=click.Path(path_type=Path, exists=True, dir_okay=False), required=True)
-    @click.option("--protocol-version", required=True)
+    @click.option("--protocol-version", default=STUDY_PROTOCOL_VERSION, show_default=True)
     @click.option("--application-revision", default=None)
     @click.option("--replace-existing", is_flag=True, help="DEVELOPMENT ONLY: delete and recreate all three run tables and all their events.")
     def init_study_run_command(

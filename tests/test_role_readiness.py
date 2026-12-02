@@ -9,7 +9,7 @@ from sqlalchemy import MetaData, Table, select, text
 
 import server
 from app.database import db
-from app.run_tables import initialize_study_run
+from app.run_tables import STUDY_PROTOCOL_VERSION, initialize_study_run
 from screening_fixtures import assert_initial_phase_acknowledged, ready_pair
 
 
@@ -44,7 +44,7 @@ class RoleReadinessTests(unittest.TestCase):
                 db.engine,
                 "test",
                 {"human_verification_required": True},
-                "dialogue_v2",
+                STUDY_PROTOCOL_VERSION,
             )
         with server.rooms_lock:
             server.rooms.clear()
@@ -91,6 +91,8 @@ class RoleReadinessTests(unittest.TestCase):
         room["current_claim_index"] = 10
         room["current_claim"] = None
         room["next_speaker"] = None
+        # Individual interviewee completion requires an archived final dialogue, not only an index.
+        room["dialogues"] = [{"dialogue_number": 10}]
         return room
 
     def prepare_judgement(self, condition):
@@ -495,9 +497,8 @@ class RoleReadinessTests(unittest.TestCase):
                 self.assertIs(poll["report_inappropriate"], False)
                 self.assertIs(poll["report_available"], False)
             room["current_claim_index"] = 10
-            self.assertIs(self.report_poll(interviewer, interviewer_id)["dialogue_complete"], True)
-            self.assertIs(self.report_poll(interviewer, interviewer_id)["report_available"], False)
-            self.assertIs(self.report_poll(interviewer, interviewer_id)["report_inappropriate"], False)
+            self.assertEqual(self.report_poll(interviewer, interviewer_id),
+                             {"dialogue_complete": True, "next_url": "/feedback"})
 
     def test_true_report_replay_after_completion_remains_idempotent(self):
         room, interviewer, interviewer_id, interviewee, interviewee_id = self.prepare_message_turn()
@@ -631,6 +632,7 @@ class RoleReadinessTests(unittest.TestCase):
         room["current_claim"] = None
         room["current_claim_index"] = 10
         room["next_speaker"] = None
+        room["dialogues"].append({"dialogue_number": 10})
         for client in (interviewer, interviewee, interviewer):
             response = client.post("/submit_feedback", data={
                 "task_skill": "5", "task_difficulty": "4", "task_motivation": "6",
@@ -679,30 +681,13 @@ class RoleReadinessTests(unittest.TestCase):
                 json={"room_participant_id": interviewer_id},
             )
             self.assertEqual(continued.status_code, 201)
-            self.assertEqual(room["current_claim_index"], 9)
-            self.assertIsNotNone(room["current_claim"])
-
-            clock.return_value = 101.0
-            countdown = clients[interviewee_id].get(
-                f"/api/rooms/ROOM01/messages?room_participant_id={interviewee_id}"
-            ).get_json()
-            self.assertEqual(countdown["seconds_remaining"], 2.0)
-            self.assertEqual(countdown["dialogue_number"], 10)
-            self.assertFalse(countdown["transition_complete"])
-            self.assertEqual(room["current_claim_index"], 9)
-            interviewer_countdown = clients[interviewer_id].get(
-                f"/api/rooms/ROOM01/messages?room_participant_id={interviewer_id}"
-            ).get_json()
-            self.assertEqual(interviewer_countdown["seconds_remaining"], countdown["seconds_remaining"])
-            self.assertEqual(interviewer_countdown["dialogue_number"], countdown["dialogue_number"])
-
-            clock.return_value = 104.0
+            self.assertEqual(continued.get_json(), {"status": "ok", "next_url": "/feedback"})
+            self.assertEqual(room["current_claim_index"], 10)
+            self.assertIsNone(room["current_claim"])
             for participant_id, client in clients.items():
                 with self.subTest(participant_id=participant_id):
                     poll = client.get(f"/api/rooms/ROOM01/messages?room_participant_id={participant_id}")
-                    self.assertTrue(poll.get_json()["dialogue_complete"])
-                    self.assertTrue(poll.get_json()["transition_complete"])
-                    self.assertIsNone(poll.get_json()["dialogue_number"])
+                    self.assertEqual(poll.get_json(), {"next_url": "/feedback", "dialogue_complete": True})
                     self.assertEqual(room["current_claim_index"], 10)
                     self.assertIsNone(room["current_claim"])
                     self.assertEqual(client.get("/dialogue").location, "/feedback")
@@ -715,7 +700,7 @@ class RoleReadinessTests(unittest.TestCase):
     def test_feedback_submission_requires_all_ten_dialogues(self):
         self.pair()
         room = server.rooms["ROOM01"]
-        room["ready"].update(room["participants"])
+        ready_pair(self, (self.first, self.second))
 
         response = self.first.post("/submit_feedback", data={})
 

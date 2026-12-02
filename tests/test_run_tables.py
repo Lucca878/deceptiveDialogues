@@ -9,7 +9,7 @@ import click
 from sqlalchemy import create_engine, inspect, select, text
 
 from app.run_tables import (
-    _run_tables, _table_names, _unfinished_table,
+    STUDY_PROTOCOL_VERSION, _run_tables, _table_names, _unfinished_table,
     load_study_configuration, initialize_study_run, persist_raw_events,
     persist_unfinished_raw_events,
 )
@@ -164,12 +164,12 @@ class RunTableInitializationTests(unittest.TestCase):
                 self.assertTrue(instruction["text"])
 
         # Persisting the loaded config stores the same candidate snapshot in metadata.
-        initialize_study_run(self.engine, "test", loaded, "dialogue_v6")
+        initialize_study_run(self.engine, "test", loaded, STUDY_PROTOCOL_VERSION)
         _, _, metadata = _run_tables("test")
         with self.engine.connect() as connection:
             saved = connection.execute(select(metadata)).mappings().one()
         saved_configuration = saved["configuration"]
-        self.assertEqual(saved["protocol_version"], "dialogue_v6")
+        self.assertEqual(saved["protocol_version"], "dialogue_v7")
         self.assertEqual(saved["schema_version"], 1)
         self.assertEqual(saved_configuration["candidate_cities"], expected_cities)
         self.assertEqual(saved_configuration["condition_allocation"], loaded["condition_allocation"])
@@ -384,10 +384,14 @@ class RunTableInitializationTests(unittest.TestCase):
         with server.app.app_context(), patch.dict(server.db.engines, {None: self.engine}), patch.dict(server.app.config, TURNSTILE_ENABLED=True):
             result = server.app.test_cli_runner().invoke(args=[
                 "init-study-run", "--run-id", "test", "--config", "config/study_test.json",
-                "--protocol-version", "dialogue_v4",
             ])
         self.assertEqual(result.exit_code, 0, result.output)
         self.assertIn("raw_test, metadata_test and unfinished_test", result.output)
+        _, _, metadata = _run_tables("test")
+        with self.engine.connect() as connection:
+            saved = connection.execute(select(metadata)).mappings().one()
+        self.assertEqual(saved["protocol_version"], "dialogue_v7")
+        self.assertEqual(saved["schema_version"], 1)
 
 
 if __name__ == "__main__":

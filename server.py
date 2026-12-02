@@ -768,6 +768,11 @@ def _room_timeout_response(room, code, room_participant_id):
         # Gate navigation precedes ordinary message fields; mutations remain unavailable.
         # Report/rating handlers preserve accepted retries and reject new actions without an active claim.
         return jsonify(next_url=url_for("study_phase")), 200 if request.method == "GET" else 409
+    if request.endpoint == "get_room_messages":
+        destination = _phase_destination(room, room_participant_id)
+        if destination != url_for("dialogue"):
+            # Own final navigation wins over countdown fields without blocking the partner's mutations.
+            return jsonify(next_url=destination, dialogue_complete=_dialogue_complete(room, room_participant_id))
     if request.endpoint in ("send_room_message", "set_typing"):
         timer = room.get("message_timeout")
         if timer and timer["phase"] == "confirmation" and timer["owner"] == room_participant_id:
@@ -906,8 +911,70 @@ def _unfinished_page_response(room, code, pid):
     return response
 
 
-def _dialogue_complete(room):
+def _final_dialogue_ready(room, pid):
+    """Called under rooms_lock; final departure depends only on the bound role's work."""
+    if pid not in room["participants"] or not _chat_ready(room):
+        return False
+    claim = room.get("current_claim")
+    if room["participants"][pid] == "interviewer":
+        # Clearing the tenth claim happens only after valid judgement and Continue archival.
+        return room["current_claim_index"] >= 10 and claim is None
+    if room["participants"][pid] != "interviewee":
+        return False
+    if claim is not None:
+        # Partner categorisation/judgement must not delay the interviewee's own final check.
+        return (claim["dialogue_id"] == 10 and claim.get("question_turns_ended") is True
+                and claim.get("pending_question_heat_event_id") is None)
+    # A saved final dialogue proves its final answer and required rating preceded Continue.
+    return room["current_claim_index"] >= 10 and any(
+        item["dialogue_number"] == 10 for item in room.get("dialogues", [])
+    )
+
+
+def _final_check_gate(room):
+    """Called under rooms_lock; save one final check without blocking the active claim APIs."""
+    phase = STUDY_CONFIGURATION["phases"][-1]
+    if not phase["attention_check"] or not any(_final_dialogue_ready(room, pid) for pid in room["participants"]):
+        return None
+    history = room.setdefault("phase_gate_history", {})
+    key = (phase["id"], "attention_check")
+    if key not in history:
+        # The interviewee may arrive before Continue; otherwise use the actual archived city.
+        claim = room.get("current_claim") or next(
+            item for item in room["dialogues"] if item["dialogue_number"] == 10
+        )
+        city_id = claim["city_id"]
+        distractors = [item for item in dict.fromkeys(STUDY_CONFIGURATION["attention_check"]["distractor_city_ids"])
+                       if item != city_id]
+        names = {item: name for item, name, _ in CANDIDATE_CITIES}
+        options = [{"id": item, "name": names[item]} for item in [city_id, *sample(distractors, 4)]]
+        shuffle(options)  # Save the same five shuffled options for both participants and all retries.
+        history[key] = {"phase_id": phase["id"], "phase_index": len(STUDY_CONFIGURATION["phases"]),
+                        "stage": "attention_check", "dialogue_number": 10, "correct_city_id": city_id,
+                        "submissions": {}, "started_at": {}, "options": options}
+    return history[key]
+
+
+def _participant_phase_gate(room, pid):
+    """Called under rooms_lock; earlier gates are paired, the final check is participant-bound."""
+    if room.get("phase_gate"):
+        return room["phase_gate"]
+    if _final_dialogue_ready(room, pid):
+        gate = _final_check_gate(room)
+        if gate and pid not in gate["submissions"]:
+            return gate
+    return None
+
+
+def _dialogue_complete(room, pid=None):
     """Called under rooms_lock; report completion without exposing the claim order."""
+    if pid is not None:
+        if not _final_dialogue_ready(room, pid):
+            return False
+        if not STUDY_CONFIGURATION["phases"][-1]["attention_check"]:
+            return True
+        gate = _final_check_gate(room)
+        return gate is not None and pid in gate["submissions"]
     if room["current_claim"] is not None or room.get("phase_gate") or not room.get("phases_resolved"):
         return False
     interviewee_room_participant_id = next(
@@ -1003,6 +1070,13 @@ def _sync_study_phase(room, code):
                     occurred_at=_utc_timestamp(),
                 ))
                 completed.add(phase_index)
+            if phase_index == len(STUDY_CONFIGURATION["phases"]):
+                # Final completion stays at Continue; the saved final check never becomes a paired API gate.
+                gate = _final_check_gate(room)
+                if gate and set(gate["submissions"]) >= set(room["participants"]):
+                    checked.add(phase_index)
+                room["phases_resolved"] = not phase["attention_check"] or phase_index in checked
+                return
             if phase["attention_check"] and phase_index not in checked:
                 stage = "attention_check"
         elif phase_index not in announced:
@@ -1047,16 +1121,16 @@ def _sync_study_phase(room, code):
     room["phases_resolved"] = True
 
 
-def _phase_destination(room):
+def _phase_destination(room, pid):
     """Called under rooms_lock; navigation targets are exclusively server-whitelisted routes."""
-    if room.get("phase_gate"):
+    if _participant_phase_gate(room, pid):
         return url_for("study_phase")
-    return url_for("feedback") if _dialogue_complete(room) else url_for("dialogue")
+    return url_for("feedback") if _dialogue_complete(room, pid) else url_for("dialogue")
 
 
 def _phase_for_client(room, pid, error=None):
     """Called under rooms_lock; project only this participant's public gate fields."""
-    gate = room["phase_gate"]
+    gate = _participant_phase_gate(room, pid)
     phase = STUDY_CONFIGURATION["phases"][gate["phase_index"] - 1]
     return dict(
         stage=gate["stage"], phase_id=gate["phase_id"],
@@ -1083,7 +1157,7 @@ def study_phase():
         if not _chat_ready(room):
             return redirect(url_for("role_instructions"))
         _sync_study_phase(room, code)
-        gate = room.get("phase_gate")
+        gate = _participant_phase_gate(room, pid)
         error = None
         response_status = 200
         if request.method == "POST":
@@ -1103,7 +1177,9 @@ def study_phase():
                     # Preserve accepted values even if a lost-response retry arrives after the gate resolves.
                     if submitted_gate["submissions"][pid] != answer:
                         return "That response has already been recorded.", 409
-                    return redirect(_phase_destination(room))
+                    if room.get("feedback_submissions") and not _persist_finished_room(room):
+                        return _timeout_retry_response()
+                    return redirect(_phase_destination(room, pid))
                 if stages[0] == "attention_check" and answer not in {option["id"] for option in gate["options"]}:
                     error, response_status = "Choose one city before continuing.", 400
                 elif pid not in gate["started_at"]:
@@ -1129,13 +1205,16 @@ def study_phase():
                     if set(gate["submissions"]) >= set(room["participants"]):
                         marker = "phases_checked" if stages[0] == "attention_check" else "phases_announced"
                         room[marker].add(gate["phase_index"])
-                        room["phase_gate"] = None
+                        if room.get("phase_gate") is gate:
+                            room["phase_gate"] = None
                         _sync_study_phase(room, code)
-                    return redirect(_phase_destination(room))
+                    if room.get("feedback_submissions") and not _persist_finished_room(room):
+                        return _timeout_retry_response()
+                    return redirect(_phase_destination(room, pid))
         if gate is None:
             if error:
                 return error, response_status
-            return redirect(_phase_destination(room))
+            return redirect(_phase_destination(room, pid))
         response = app.make_response(render_template("study_phase.html", **_phase_for_client(room, pid, error)))
         response.status_code = response_status
         response.headers["Cache-Control"] = "no-store"
@@ -1163,9 +1242,9 @@ def study_phase_status():
             if not _persist_unfinished_room(room):
                 return _timeout_retry_response()
             return jsonify(next_url=None, **_termination_for_client(room, pid))
-        gate = room.get("phase_gate")
+        gate = _participant_phase_gate(room, pid)
         same_gate = gate and request.args.get("phase_id") == gate["phase_id"] and request.args.get("stage") == gate["stage"]
-        response = jsonify(next_url=None if same_gate else _phase_destination(room))
+        response = jsonify(next_url=None if same_gate else _phase_destination(room, pid))
         response.headers["Cache-Control"] = "no-store"
         return response
 
@@ -1193,10 +1272,9 @@ def dialogue():
             return redirect(url_for("role_instructions"))
         _advance_transition(room, monotonic())
         _sync_study_phase(room, session["room_code"])
-        if room.get("phase_gate"):
-            return redirect(url_for("study_phase"))
-        if _dialogue_complete(room):
-            return redirect(url_for("feedback"))
+        destination = _phase_destination(room, room_participant_id)
+        if destination != url_for("dialogue"):
+            return redirect(destination)
         # If there is no current claim, generate one based on the interviewee's next city and screening answers.
         if room["current_claim"] is None:
             # Identify the interviewee and retrieve their next city and corresponding screening answer.
@@ -1313,8 +1391,8 @@ def debriefing():
             return terminal
         if not _chat_ready(room):
             return redirect(url_for("role_instructions"))
-        if not _dialogue_complete(room):
-            return redirect(url_for("dialogue"))
+        if not _dialogue_complete(room, room_participant_id):
+            return redirect(_phase_destination(room, room_participant_id))
         if room_participant_id not in room.get("feedback_submissions", {}):
             return redirect(url_for("feedback"))
         _acknowledge_transition(room, room_participant_id)
@@ -1337,8 +1415,8 @@ def feedback():
             return terminal
         if not _chat_ready(room):
             return redirect(url_for("role_instructions"))
-        if not _dialogue_complete(room):
-            return redirect(url_for("dialogue"))
+        if not _dialogue_complete(room, room_participant_id):
+            return redirect(_phase_destination(room, room_participant_id))
         _acknowledge_transition(room, room_participant_id)
         # Keep the completion page final for this participant after feedback is saved.
         submitted = room_participant_id in room.get("feedback_submissions", {})
@@ -1361,8 +1439,8 @@ def study_ended():
             return terminal
         if not _chat_ready(room):
             return redirect(url_for("role_instructions"))
-        if not _dialogue_complete(room):
-            return redirect(url_for("dialogue"))
+        if not _dialogue_complete(room, room_participant_id):
+            return redirect(_phase_destination(room, room_participant_id))
         if room_participant_id not in room.get("feedback_submissions", {}):
             return redirect(url_for("feedback"))
         # Disable caching so a stale final page does not linger after navigation.
@@ -1389,8 +1467,8 @@ def complete_study():
             return terminal
         if not _chat_ready(room):
             return redirect(url_for("role_instructions"))
-        if not _dialogue_complete(room):
-            return redirect(url_for("dialogue"))
+        if not _dialogue_complete(room, room_participant_id):
+            return redirect(_phase_destination(room, room_participant_id))
         if room_participant_id not in room.get("feedback_submissions", {}):
             return redirect(url_for("feedback"))
 
@@ -1443,16 +1521,8 @@ def complete_study():
                 state.setdefault("raw_events", []).append(completion_event)
                 state["study_completed_event_id"] = completion_event["event_id"]
 
-            try:
-                # Save this participant's final interval/completion events and any room updates as one raw-event batch.
-                persist_raw_events(
-                    db.engine,
-                    app.config["STUDY_RUN_ID"],
-                    [*state.get("raw_events", []), *room.get("raw_events", [])],
-                )
-            except (SQLAlchemyError, KeyError, TypeError, ValueError):
-                # Do not send the participant away when the final timestamp could not be saved; they can retry.
-                app.logger.exception("Could not save final raw study events.")
+            # Save closed intervals for both participants without freezing the partner's pending judgement/page.
+            if not _persist_finished_room(room):
                 return "Could not save your completion time. Please try again.", 503
 
             session["prolific_redirect_at"] = previous_redirect_at or redirect_at
@@ -1468,6 +1538,27 @@ def complete_study():
     _close_open_page_visit(participant_id, final_redirect_at)
     # Redirect using only the server-configured destination, never a browser-provided URL.
     return redirect(app.config["PROLIFIC_COMPLETION_URL"])
+
+
+def _persist_finished_room(room):
+    """Called under rooms_lock; incrementally save closed events while either participant finishes."""
+    events = list(room.get("raw_events", []))
+    open_event_ids = set()
+    for participant_id in room["participant_ids"].values():
+        state = study_sessions.get(participant_id, {})
+        events.extend(state.get("raw_events", []))
+        visit = state.get("open_page_visit")
+        if visit:
+            open_event_ids.add(visit.get("event_id"))
+    # A partner may still be judging; insert its interval only once Continue closes it.
+    pending = [event for event in events if event["event_id"] not in open_event_ids
+               and not (event["event_type"] == "judgement_submitted" and event.get("ended_at") is None)]
+    try:
+        # Serialize completion writes with protocol mutations so stable IDs remain retry-safe.
+        persist_raw_events(db.engine, app.config["STUDY_RUN_ID"], pending)
+    except (SQLAlchemyError, KeyError, TypeError, ValueError):
+        return False  # Do not log participant text or database exception payloads.
+    return True
 
 
 @app.post("/submit_feedback")
@@ -1496,8 +1587,8 @@ def submit_feedback():
             return terminal
         if not _chat_ready(room):
             return redirect(url_for("role_instructions"))
-        if not _dialogue_complete(room):
-            return redirect(url_for("dialogue"))
+        if not _dialogue_complete(room, room_participant_id):
+            return redirect(_phase_destination(room, room_participant_id))
         # Preserve the first saved form response; refreshes or repeated POSTs cannot overwrite it.
         if room_participant_id in room.get("feedback_submissions", {}):
             return redirect(url_for("debriefing"))
@@ -1544,21 +1635,13 @@ def submit_feedback():
             occurred_at=feedback_record["timestamp"],
         )
         room.setdefault("raw_events", []).append(feedback_event)
-        buffered_events = list(room["raw_events"])
-        for participant_id in room["participant_ids"].values():
-            participant_state = study_sessions.get(participant_id, {})
-            buffered_events.extend(participant_state.get("raw_events", []))
-        try:
-            # One transaction and stable event IDs make retries and the partner's later submit safe.
-            persist_raw_events(db.engine, app.config["STUDY_RUN_ID"], buffered_events)
-        except (SQLAlchemyError, KeyError, TypeError, ValueError):
+        if not _persist_finished_room(room):
             # Keep the response retryable if persistence failed; do not claim that feedback was saved.
             room["feedback_submissions"].pop(room_participant_id, None)
             room["raw_events"] = [
                 event for event in room.get("raw_events", [])
                 if event["event_id"] != feedback_event["event_id"]
             ]
-            app.logger.exception("Could not save buffered raw study events at feedback submission.")
             response = app.make_response(render_template(
                 "feedback.html",
                 submitted=False,
@@ -2309,7 +2392,8 @@ def set_question_heat(code):
         if existing_rating is not None:
             # A retry after a lost response is idempotent only when it repeats the saved value.
             if existing_rating["event_data"].get("heat_rating") == heat_rating:
-                return jsonify(ok=True), 200
+                destination = _phase_destination(room, room_participant_id)
+                return jsonify(ok=True, **({"next_url": destination} if destination != url_for("dialogue") else {})), 200
             return jsonify(error="That question already has a different rating."), 409
         if room["current_claim"] is None:
             return jsonify(error="There is no active question to rate."), 403
@@ -2345,8 +2429,9 @@ def set_question_heat(code):
         # Clearing the server-side target makes retries unable to create duplicate rating events.
         del room["current_claim"]["pending_question_heat_event_id"]
         _sync_message_timeout(room, code.upper())
+        destination = _phase_destination(room, room_participant_id)
 
-    return jsonify(ok=True), 201
+    return jsonify(ok=True, **({"next_url": destination} if destination != url_for("dialogue") else {})), 201
 
 
 def _dialogue_report(room, room_participant_id, dialogue_number):
@@ -2510,10 +2595,15 @@ def continue_claim(code):
         timeout_response = _room_timeout_response(room, code, room_participant_id)
         if timeout_response is not None:
             return timeout_response
-        if room["current_claim"] is None:
-            return jsonify(error="The opening claim must be available before continuing."), 403
         if room["participants"][room_participant_id] != "interviewer":
             return jsonify(error="Only the interviewer can continue to the next claim."), 403
+        if _final_dialogue_ready(room, room_participant_id):
+            # Retry the saved final Continue without repeating report, timing, archival or advancement.
+            if room.get("feedback_submissions") and not _persist_finished_room(room):
+                return _timeout_retry_response()
+            return jsonify(status="ok", next_url=_phase_destination(room, room_participant_id)), 200
+        if room["current_claim"] is None:
+            return jsonify(error="The opening claim must be available before continuing."), 403
         if room["current_claim"].get("judgement") is None:
             return jsonify(error="A judgement must be submitted before continuing."), 403
         if room.get("transition_end") is not None:
@@ -2570,6 +2660,20 @@ def continue_claim(code):
             "judgement_ended_at": current_claim.get("judgement_ended_at"),
             "judgement_duration_seconds": current_claim.get("judgement_duration_seconds", 0.0),
         })
+
+        if current_claim["dialogue_id"] == 10:
+            # Final Continue archives above, then clears immediately; there is no next-dialogue countdown.
+            room["current_claim_index"] += 1
+            room["current_claim"] = None
+            room["next_speaker"] = None
+            room["typing"].clear()
+            for key in ("transition_end", "transition_advanced", "transition_pending"):
+                room.pop(key, None)
+            _sync_study_phase(room, code.upper())
+            _sync_message_timeout(room, code.upper())
+            if room.get("feedback_submissions") and not _persist_finished_room(room):
+                return _timeout_retry_response()
+            return jsonify(status="ok", next_url=_phase_destination(room, room_participant_id)), 201
 
         # Start a server-timed 3-second transition on this valid Continue click; keep the current claim until the countdown expires. We need to store the transition deadline in the room.
         transition_start = monotonic() # Record the start time of the transition
@@ -2688,7 +2792,7 @@ def get_room_messages(code):
         if room_participant_id not in pending:
             seconds_remaining = None
         # Report only the completion boolean, never the private shuffled claim order.
-        dialogue_complete = _dialogue_complete(room)
+        dialogue_complete = _dialogue_complete(room, room_participant_id)
         dialogue_number = current_claim["dialogue_id"] if current_claim else None
         own_report = _dialogue_report(room, room_participant_id, dialogue_number) if current_claim else None
         own_report_inappropriate = bool(

@@ -158,7 +158,11 @@ class StudyPhaseTests(unittest.TestCase):
         self.assertEqual(response.get_json(), expected)
         for client, pid in self.roles.values():
             payload = client.get("/api/rooms/ROOM01/messages", query_string={"room_participant_id": pid}).get_json()
-            self.assertEqual(payload["question_number"], question_count)
+            if number == 10 and self.room["participants"][pid] == "interviewee":
+                self.assertEqual(payload["next_url"], "/study-phase" if self.configuration["phases"][-1]["attention_check"] else "/feedback")
+                self.assertNotIn("seconds_remaining", payload)
+            else:
+                self.assertEqual(payload["question_number"], question_count)
             for private in ("correct", "ground_truth", "truth_status", "conditions"):
                 self.assertNotIn(private, payload)
         self.assertEqual(self.action("interviewer", "judgement", judgement="true", confidence=70).get_json(), expected)
@@ -166,7 +170,7 @@ class StudyPhaseTests(unittest.TestCase):
         self.assertEqual(len([event for event in self.events("judgement_submitted")
                               if event["dialogue_number"] == number]), 1)
         self.assertEqual(self.action("interviewer", "continue").status_code, 201)
-        self.assertEqual(self.action("interviewer", "continue").status_code, 409)
+        self.assertEqual(self.action("interviewer", "continue").status_code, 200 if number == 10 else 409)
         self.now += 4
         client, pid = self.roles["interviewer"]
         self.assertEqual(client.get("/api/rooms/ROOM01/messages", query_string={
@@ -174,7 +178,9 @@ class StudyPhaseTests(unittest.TestCase):
         }).status_code, 200)
 
     def answer_check(self):
-        gate = self.room["phase_gate"]
+        final = self.room["current_claim_index"] == 10
+        gate = (self.room["phase_gate_history"][(self.configuration["phases"][-1]["id"], "attention_check")]
+            if final else self.room["phase_gate"])
         self.assertEqual(gate["stage"], "attention_check")
         last_claim = self.room["dialogues"][-1]
         self.assertEqual(gate["correct_city_id"], last_claim["city_id"])
@@ -192,9 +198,12 @@ class StudyPhaseTests(unittest.TestCase):
             self.assertEqual(response.headers["Cache-Control"], "no-store")
             for private in (b"correct_city_id", b"ground_truth", b"truth_status", b"conditions", b"familiarity"):
                 self.assertNotIn(private, response.data)
-        self.assertEqual(self.submit(self.first, gate, wrong, visit=False).location, "/study-phase")
+        self.assertEqual(self.submit(self.first, gate, wrong, visit=False).location, "/feedback" if final else "/study-phase")
         waiting = self.first.get("/study-phase")
-        self.assertIn(b"Waiting for your partner", waiting.data)
+        if final:
+            self.assertEqual(waiting.location, "/feedback")
+        else:
+            self.assertIn(b"Waiting for your partner", waiting.data)
         self.assertNotIn(b"correct", waiting.data.lower())
         self.assertNotIn(b"city-id", waiting.data)
         self.assertEqual(self.second.get("/dialogue").location, "/study-phase")
@@ -211,6 +220,259 @@ class StudyPhaseTests(unittest.TestCase):
             with db.engine.connect() as connection:
                 return list(connection.execute(select(table)).mappings())
 
+    def prepare_final_answer(self, check_enabled=True):
+        """Complete earlier paired phases through HTTP, leaving final category/rating pending."""
+        self.configuration["questions_per_dialogue"] = 1
+        self.configuration["phases"][-1]["attention_check"] = check_enabled
+        self.start_pair()
+        for number in range(1, 10):
+            if number in (3, 9):
+                self.acknowledge()
+            self.finish_dialogue(expected_feedback=3 <= number <= 8)
+            if number in (2, 8):
+                self.answer_check()
+        for client, _ in self.roles.values():
+            self.assertEqual(client.get("/dialogue").status_code, 200)
+        self.assertEqual(self.room["current_claim"]["dialogue_id"], 10)
+        self.assertEqual(self.action("interviewer", "messages", text="Final question?").status_code, 201)
+        self.assertEqual(self.action("interviewee", "messages", text="Final answer.").status_code, 201)
+
+    def rate_final_answer(self, destination="/study-phase"):
+        response = self.action("interviewee", "question-heat", heat_rating=3,
+                               dialogue_number=10, turn_number=1)
+        self.assertEqual(response.status_code, 201)
+        self.assertEqual(response.get_json(), {"ok": True, "next_url": destination})
+
+    def final_gate(self):
+        return self.room["phase_gate_history"][(self.configuration["phases"][-1]["id"], "attention_check")]
+
+    def assert_downstream_blocked(self, role, destination):
+        client, _ = self.roles[role]
+        events_before = deepcopy(self.room["raw_events"])
+        for path in ("/feedback", "/debriefing", "/study-ended", "/complete-study"):
+            with self.subTest(role=role, path=path, destination=destination):
+                self.assertEqual(client.get(path).location, destination)
+        self.assertEqual(client.post("/submit_feedback", data=self.feedback_form()).location, destination)
+        self.assertEqual(self.room["raw_events"], events_before)
+        self.assertNotIn(self.roles[role][1], self.room.get("feedback_submissions", {}))
+        self.assertNotIn(self.roles[role][1], self.room.get("participants_completed_at", {}))
+
+    def feedback_form(self):
+        return {"task_skill": "5", "task_difficulty": "4", "task_motivation": "6",
+                "strategy": "Ask focused questions", "additional_feedback": ""}
+
+    def complete_own_check(self, role):
+        client, _ = self.roles[role]
+        gate = self.final_gate()
+        self.assertEqual(self.submit(client, gate, gate["correct_city_id"]).location, "/feedback")
+        self.assertEqual(client.get("/study-phase").location, "/feedback")
+        self.assertEqual(client.get("/api/study-phase", query_string={
+            "phase_id": gate["phase_id"], "stage": gate["stage"],
+        }).get_json(), {"next_url": "/feedback"})
+
+    def complete_own_handoff(self, role):
+        client, _ = self.roles[role]
+        self.assertEqual(client.get("/feedback").status_code, 200)
+        self.assertEqual(client.post("/submit_feedback", data=self.feedback_form()).location, "/debriefing")
+        self.assertEqual(client.get("/debriefing").status_code, 200)
+        self.assertEqual(client.get("/study-ended").status_code, 200)
+        self.assertEqual(client.get("/complete-study").location, server.app.config["PROLIFIC_COMPLETION_URL"])
+
+    def finish_final_judgement(self, destination="/study-phase"):
+        self.assertEqual(self.action("interviewer", "question-type", question_type="open-ended").status_code, 200)
+        self.assertEqual(self.action("interviewer", "judgement", judgement="true", confidence=70).status_code, 201)
+        response = self.action("interviewer", "continue")
+        self.assertEqual(response.status_code, 201)
+        self.assertEqual(response.get_json(), {"status": "ok", "next_url": destination})
+
+    def test_final_rating_is_required_and_interviewee_handoff_does_not_wait_for_partner_work(self):
+        self.prepare_final_answer()
+        for role in self.roles:
+            self.assert_downstream_blocked(role, "/dialogue")
+            self.assertEqual(self.roles[role][0].get("/study-phase").location, "/dialogue")
+        self.assertEqual(self.action("interviewer", "continue").status_code, 403)
+        self.assertEqual(self.action("interviewer", "judgement", judgement="true", confidence=70).status_code, 403)
+        self.assertNotIn(("final", "attention_check"), self.room["phase_gate_history"])
+        self.rate_final_answer()
+        self.assertIsNone(self.room["phase_gate"])
+        self.assert_downstream_blocked("interviewee", "/study-phase")
+        self.assert_downstream_blocked("interviewer", "/dialogue")
+        interviewer, interviewer_pid = self.roles["interviewer"]
+        gate = self.final_gate()
+        self.assertEqual(self.submit(interviewer, gate, gate["correct_city_id"], visit=False).status_code, 409)
+        self.assertEqual(self.action("interviewee", "continue").status_code, 403)
+        self.assertEqual(self.action("interviewee", "judgement", judgement="true", confidence=70).status_code, 403)
+        self.complete_own_check("interviewee")
+        self.complete_own_handoff("interviewee")
+        self.assertEqual(set(gate["submissions"]), {self.roles["interviewee"][1]})
+        self.assertEqual(self.room["current_claim_index"], 9)
+        self.assertIsNone(self.room["current_claim"].get("judgement"))
+        self.assertIsNotNone(self.room["current_claim"]["pending_question_type_message_id"])
+        self.assertEqual([event["dialogue_number"] for event in self.events("phase_completed")], [2, 8])
+        self.assert_downstream_blocked("interviewer", "/dialogue")
+        self.now += 10000
+        server._sweep_message_timeouts()
+        self.assertIsNone(self.room.get("message_timeout"))
+        self.assertNotIn("termination", self.room)
+        # The departed interviewee must not turn the saved final check into a paired mutation gate.
+        self.finish_final_judgement()
+        self.assert_downstream_blocked("interviewer", "/study-phase")
+        self.assertNotIn(interviewer_pid, self.room.get("participants_completed_at", {}))
+        self.complete_own_check("interviewer")
+        self.complete_own_handoff("interviewer")
+        saved = self.rows("raw_test")
+        self.assertEqual(len([row for row in saved if row["event_type"] == "study_completed"]), 2)
+        final_checks = [row for row in saved if row["event_type"] == "attention_check_submitted" and row["dialogue_number"] == 10]
+        final_phase = next(row for row in saved if row["event_type"] == "phase_completed" and row["dialogue_number"] == 10)
+        self.assertLess(next(row for row in final_checks if row["participant_id"] == self.room["participant_ids"][self.roles["interviewee"][1]])["occurred_at"], final_phase["occurred_at"])
+        self.assertEqual(len(final_checks), 2)
+        self.assertEqual(self.rows("unfinished_test"), [])
+
+    def test_interviewer_can_finish_first_but_cannot_skip_judgement_continue_or_own_check(self):
+        self.prepare_final_answer()
+        self.rate_final_answer()
+        interviewer, _ = self.roles["interviewer"]
+        self.assertEqual(self.action("interviewer", "question-type", question_type="open-ended").status_code, 200)
+        self.assert_downstream_blocked("interviewer", "/dialogue")
+        self.assertEqual(self.action("interviewer", "continue").status_code, 403)
+        self.assertEqual(self.action("interviewer", "judgement", judgement="true", confidence=70).get_json(), {"status": "ok"})
+        self.assert_downstream_blocked("interviewer", "/dialogue")
+        gate = self.final_gate()
+        self.assertEqual(self.submit(interviewer, gate, gate["correct_city_id"], visit=False).status_code, 409)
+        self.assertEqual(self.action("interviewer", "continue").get_json(), {"status": "ok", "next_url": "/study-phase"})
+        self.assertEqual(self.room["current_claim_index"], 10)
+        self.assertIsNone(self.room["current_claim"])
+        self.assertIsNone(self.room["phase_gate"])
+        self.assert_downstream_blocked("interviewer", "/study-phase")
+        self.complete_own_check("interviewer")
+        self.complete_own_handoff("interviewer")
+        self.assert_downstream_blocked("interviewee", "/study-phase")
+        self.complete_own_check("interviewee")
+        self.complete_own_handoff("interviewee")
+        self.assertTrue(self.room["phases_resolved"])
+
+    def test_final_check_options_and_retries_stay_stable_without_countdown_or_partner_wait(self):
+        self.prepare_final_answer()
+        self.sample.reset_mock()
+        self.shuffle.reset_mock()
+        self.rate_final_answer()
+        gate = self.final_gate()
+        options = deepcopy(gate["options"])
+        correct = gate["correct_city_id"]
+        option_ids = [option["id"] for option in options]
+        self.assertEqual(len(set(option_ids)), 5)
+        self.assertEqual(option_ids.count(correct), 1)
+        self.assertEqual(correct, self.room["current_claim"]["city_id"])
+        self.assertTrue(set(option_ids) - {correct} <= set(self.configuration["attention_check"]["distractor_city_ids"]))
+        interviewee, pid = self.roles["interviewee"]
+        self.assertEqual(self.submit(interviewee, gate, correct, visit=False).status_code, 409)
+        self.assertEqual(gate["started_at"], {})
+        for _ in range(2):
+            page = interviewee.get("/study-phase")
+            self.assertEqual(page.headers["Cache-Control"], "no-store")
+            markup = StudyPhaseMarkup(page.get_data(as_text=True))
+            self.assertEqual([attrs["value"] for tag, attrs, _ in markup.elements if tag == "input" and attrs.get("type") == "radio"], option_ids)
+            self.assertNotIn(b"Waiting for your partner", page.data)
+            for private in (b"correct_city_id", b"truth_status", b"ground_truth", b"conditions"):
+                self.assertNotIn(private, page.data)
+            self.assertEqual(interviewee.get("/api/rooms/ROOM01/messages", query_string={"room_participant_id": pid}).get_json(),
+                             {"next_url": "/study-phase", "dialogue_complete": False})
+        started_at = gate["started_at"][pid]
+        self.assertEqual(self.submit(interviewee, gate, "not-an-option", visit=False).status_code, 400)
+        self.now += 9
+        self.assertEqual(self.submit(interviewee, gate, correct, visit=False, room_participant_id=self.roles["interviewer"][1],
+                                     role="interviewer", occurred_at="1900-01-01").location, "/feedback")
+        event = self.events("attention_check_submitted")[-1]
+        self.assertEqual(event["participant_id"], self.room["participant_ids"][pid])
+        self.assertEqual(event["event_data"]["role"], "interviewee")
+        self.assertEqual(event["started_at"], started_at)
+        self.assertEqual(event["occurred_at"], self.utc())
+        self.assertEqual(event["duration_seconds"], 9.0)
+        accepted = deepcopy(self.events("attention_check_submitted"))
+        self.assertEqual(self.submit(interviewee, gate, correct, visit=False).location, "/feedback")
+        wrong = next(city for city in option_ids if city != correct)
+        self.assertEqual(self.submit(interviewee, gate, wrong, visit=False).status_code, 409)
+        self.finish_final_judgement()
+        for key in ("transition_end", "transition_pending", "transition_advanced"):
+            self.assertNotIn(key, self.room)
+        self.assertIsNone(self.room.get("message_timeout"))
+        snapshot = deepcopy(self.room["dialogues"])
+        self.assertEqual(self.action("interviewer", "continue").status_code, 200)
+        self.assertEqual(self.room["dialogues"], snapshot)
+        self.assertEqual(len([event for event in self.events("dialogue_continued") if event["dialogue_number"] == 10]), 1)
+        interviewer, _ = self.roles["interviewer"]
+        page = interviewer.get("/study-phase")
+        markup = StudyPhaseMarkup(page.get_data(as_text=True))
+        self.assertEqual([attrs["value"] for tag, attrs, _ in markup.elements if tag == "input" and attrs.get("type") == "radio"], option_ids)
+        self.assertEqual(self.events("attention_check_submitted"), accepted)
+        self.complete_own_check("interviewer")
+        accepted = deepcopy(self.events("attention_check_submitted"))
+        self.assertEqual(self.submit(interviewee, gate, correct, visit=False).location, "/feedback")
+        self.assertEqual(self.submit(interviewer, gate, correct, visit=False).location, "/feedback")
+        self.assertEqual(self.events("attention_check_submitted"), accepted)
+        self.assertEqual(gate["options"], options)
+        self.sample.assert_called_once()
+        self.shuffle.assert_called_once()
+
+    def test_disabled_final_check_still_requires_own_role_completion(self):
+        self.prepare_final_answer(check_enabled=False)
+        self.assert_downstream_blocked("interviewee", "/dialogue")
+        self.rate_final_answer(destination="/feedback")
+        self.complete_own_handoff("interviewee")
+        self.assert_downstream_blocked("interviewer", "/dialogue")
+        self.finish_final_judgement(destination="/feedback")
+        self.complete_own_handoff("interviewer")
+        self.assertNotIn(("final", "attention_check"), self.room["phase_gate_history"])
+        self.assertEqual([event["dialogue_number"] for event in self.events("attention_check_submitted")], [2, 2, 8, 8])
+        self.assertTrue(self.room["phases_resolved"])
+
+    def test_early_feedback_withholds_open_partner_intervals_and_later_saves_full_duration_once(self):
+        self.prepare_final_answer()
+        self.rate_final_answer()
+        self.assertEqual(self.action("interviewer", "question-type", question_type="open-ended").status_code, 200)
+        self.now += 7
+        self.assertEqual(self.action("interviewer", "judgement", judgement="true", confidence=70).status_code, 201)
+        judgement = self.events("judgement_submitted")[-1]
+        self.assertIsNone(judgement["ended_at"])
+        interviewer, interviewer_pid = self.roles["interviewer"]
+        state = server.study_sessions[self.room["participant_ids"][interviewer_pid]]
+        visit = deepcopy(state["open_page_visit"])
+        self.complete_own_check("interviewee")
+        interviewee, _ = self.roles["interviewee"]
+        self.assertEqual(interviewee.get("/feedback").status_code, 200)
+        self.assertEqual(interviewee.post("/submit_feedback", data=self.feedback_form()).location, "/debriefing")
+        saved = {row["event_id"]: row for row in self.rows("raw_test")}
+        self.assertNotIn(judgement["event_id"], saved)
+        self.assertNotIn(visit["event_id"], saved)
+        self.assertIn(self.events("attention_check_submitted")[-1]["event_id"], saved)
+        self.assertIn(self.events("feedback_submitted")[-1]["event_id"], saved)
+        self.assertEqual(interviewee.get("/debriefing").status_code, 200)
+        self.assertEqual(interviewee.get("/complete-study").location, server.app.config["PROLIFIC_COMPLETION_URL"])
+        saved = {row["event_id"]: row for row in self.rows("raw_test")}
+        self.assertNotIn(judgement["event_id"], saved)
+        self.assertNotIn(visit["event_id"], saved)
+        self.now += 23
+        continued_at = self.utc()
+        self.assertEqual(self.action("interviewer", "continue").status_code, 201)
+        saved = {row["event_id"]: row for row in self.rows("raw_test")}
+        self.assertEqual(saved[judgement["event_id"]]["duration_seconds"], 30.0)
+        self.assertEqual(saved[judgement["event_id"]]["ended_at"], datetime.fromisoformat(continued_at).replace(tzinfo=None))
+        self.assertEqual(saved[judgement["event_id"]]["event_data"], judgement["event_data"])
+        self.assertNotIn(visit["event_id"], saved)
+        self.assertEqual(interviewer.get("/study-phase").status_code, 200)
+        self.now += 5
+        self.complete_own_check("interviewer")
+        saved = {row["event_id"]: row for row in self.rows("raw_test")}
+        self.assertEqual(saved[visit["event_id"]]["duration_seconds"], 30.0)
+        self.assertEqual(saved[visit["event_id"]]["started_at"], datetime.fromisoformat(visit["entered_at"]).replace(tzinfo=None))
+        self.assertEqual(saved[visit["event_id"]]["ended_at"], datetime.fromisoformat(continued_at).replace(tzinfo=None))
+        self.assertEqual(self.action("interviewer", "continue").get_json(), {"status": "ok", "next_url": "/feedback"})
+        self.complete_own_handoff("interviewer")
+        rows = self.rows("raw_test")
+        self.assertEqual(len({row["event_id"] for row in rows}), len(rows))
+        self.assertEqual(next(row for row in rows if row["event_id"] == judgement["event_id"]), saved[judgement["event_id"]])
+        self.assertEqual(next(row for row in rows if row["event_id"] == visit["event_id"]), saved[visit["event_id"]])
+
     def test_default_layout_keeps_ten_balanced_claims_and_persists_all_phase_events(self):
         self.configuration["questions_per_dialogue"] = 2
         self.start_pair()
@@ -222,13 +484,15 @@ class StudyPhaseTests(unittest.TestCase):
                 self.assertIsNone(self.room.get("phase_gate"))
             self.finish_dialogue(expected_feedback=3 <= number <= 8)
             if number in (2, 8, 10):
-                self.assertEqual(self.room["phase_gate"]["stage"], "attention_check")
                 if number == 10:
+                    self.assertIsNone(self.room["phase_gate"])
                     for client in (self.first, self.second):
                         for path in ("/feedback", "/debriefing", "/complete-study"):
-                            self.assertEqual(client.get(path).location, "/dialogue")
-                        self.assertEqual(client.post("/submit_feedback", data={}).location, "/dialogue")
+                            self.assertEqual(client.get(path).location, "/study-phase")
+                        self.assertEqual(client.post("/submit_feedback", data={}).location, "/study-phase")
                     self.assertNotIn("feedback_submissions", self.room)
+                else:
+                    self.assertEqual(self.room["phase_gate"]["stage"], "attention_check")
                 self.answer_check()
         self.assertTrue(self.room["phases_resolved"])
         self.assertIsNone(self.room["phase_gate"])
