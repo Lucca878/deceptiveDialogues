@@ -1,0 +1,48 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Study | The Deception Game</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='css/style.css') }}">
+</head>
+<body>
+  <main class="travel-page">
+    <section class="travel-card role-instructions-card{% if submitted %} role-instructions-card--waiting{% endif %}" id="study-phase" aria-labelledby="study-phase-title" data-phase-id="{{ phase_id }}" data-stage="{{ stage }}">
+      <h1 id="study-phase-title">{% if submitted %}Waiting for your partner{% elif stage == 'attention_check' %}A question about the conversation{% else %}The next conversations{% endif %}</h1>
+      {% if submitted %}
+      <div class="matching-progress role-instructions-waiting__progress">
+        <div class="matching-ring" aria-hidden="true"></div>
+      </div>
+      <p class="travel-lead" role="status" aria-live="polite">Please keep this page open while you are waiting.</p>
+      {% else %}
+      {% if stage == 'announcement' %}
+      <p class="travel-lead">{{ phase_text }}</p>
+      {% endif %}
+      <form class="travel-fields" id="study-phase-form" method="post" action="{{ url_for('study_phase') }}">
+        <input type="hidden" name="phase_id" value="{{ phase_id }}">
+        <input type="hidden" name="stage" value="{{ stage }}">
+        {% if stage == 'attention_check' %}
+        <div class="travel-field">
+          <label for="city-id">{{ prompt }}</label>
+          <select id="city-id" name="city_id" required{% if error %} aria-invalid="true" aria-describedby="study-phase-error"{% endif %}>
+            <option value="" selected>Select a city</option>
+            {% for option in options %}
+            <option value="{{ option.id }}">{{ option.name }}</option>
+            {% endfor %}
+          </select>
+        </div>
+        {% endif %}
+        <div class="role-instructions-actions">
+          <button class="button travel-primary" type="submit">Continue</button>
+        </div>
+      </form>
+      {% endif %}
+      <p class="field-error" id="study-phase-error" role="alert" aria-atomic="true"{% if not error %} hidden{% endif %}>{{ error or '' }}</p>
+      <p class="field-error" id="study-phase-poll-error" role="alert" aria-atomic="true" hidden></p>
+      <noscript><p>JavaScript is required to continue automatically. Refresh this page to check whether the next step is available.</p></noscript>
+    </section>
+  </main>
+  <script src="{{ url_for('static', filename='js/study_phase.js') }}" defer></script>
+</body>
+</html>

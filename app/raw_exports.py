@@ -25,27 +25,48 @@ PARTICIPANT_COLUMNS = (
     "room_id", "room_code", "role", "condition", "task_skill", "task_difficulty",
     "task_motivation", "strategy", "additional_feedback",
     "departure_status", "termination_reason", "departed_participant_id",
+    "study_phase_duration_seconds", "phase_announcement_duration_seconds",
+    "attention_check_duration_seconds", "phase_events", "attention_checks",
 ) + tuple(
     column
     for city_id, _, _ in CANDIDATE_CITIES
     for column in (f"screening_{city_id}_visited", f"screening_{city_id}_familiarity")
 )
 
-ROOM_COLUMNS = (
+ATTENTION_FIELDS = (
+    "selected_city_id", "correct_city_id", "correct", "occurred_at",
+    "started_at", "ended_at", "duration_seconds",
+)
+
+ROOM_BASE_COLUMNS = (
     "room_id", "room_code", "study_run_id", "condition", "interviewer_participant_id",
     "interviewee_participant_id", "dialogue_duration_seconds", "judgement_duration_seconds",
     "dialogue_number", "claim", "ground_truth", "judgement", "confidence", "correct",
     "interviewer_report_inappropriate", "interviewee_report_inappropriate",
+    "phase_id", "phase_index", "feedback_enabled", "questions_per_dialogue",
 ) + tuple(
-    column
-    for turn_number in range(1, 11)
-    for column in (
-        f"interviewer_message_{turn_number}",
-        f"question_type_interviewer_message_{turn_number}",
-        f"question_heat_interviewer_message_{turn_number}",
-        f"interviewee_message_{turn_number}",
-    )
+    f"{role}_attention_check_{field}"
+    for role in ("interviewer", "interviewee")
+    for field in ATTENTION_FIELDS
 )
+
+
+def _room_columns(question_count: int) -> tuple[str, ...]:
+    """Use recorded question counts, not current runtime configuration, for wide exports."""
+    return ROOM_BASE_COLUMNS + tuple(
+        column
+        for turn_number in range(1, question_count + 1)
+        for column in (
+            f"interviewer_message_{turn_number}",
+            f"question_type_interviewer_message_{turn_number}",
+            f"question_heat_interviewer_message_{turn_number}",
+            f"interviewee_message_{turn_number}",
+        )
+    )
+
+
+# Retain the historical default column list for callers; each export computes its own width.
+ROOM_COLUMNS = _room_columns(10)
 
 PAGE_DURATION_COLUMNS = {
     "verification_duration_seconds": {"verification"},
@@ -222,6 +243,31 @@ def _screening_event(events: list[dict[str, Any]], participant_id: str) -> dict[
     }
 
 
+def _phase_records(events: list[dict[str, Any]], event_types: set[str]) -> list[dict[str, Any]]:
+    """Preserve explicit phase facts and server timing, including incomplete phase histories."""
+    return [
+        {
+            "event_id": event["event_id"],
+            "event_type": event["event_type"],
+            "participant_id": event.get("participant_id"),
+            "room_id": event.get("room_id"),
+            "room_code": event.get("room_code"),
+            "dialogue_number": event.get("dialogue_number"),
+            **{field: _timestamp(event.get(field)) for field in (
+                "occurred_at", "started_at", "ended_at", "duration_seconds",
+            )},
+            **event["event_data"],
+        }
+        for event in events if event["event_type"] in event_types
+    ]
+
+
+def _interval_total(records: list[dict[str, Any]]) -> float | None:
+    """Missing intervals are unknown, not zero-duration responses."""
+    durations = [item["duration_seconds"] for item in records if item.get("duration_seconds") is not None]
+    return round(sum(durations), 3) if durations else None
+
+
 def _participant_records(events: list[dict[str, Any]], run_id: str) -> list[dict[str, Any]]:
     """Derive one participant row and a detailed JSON record from its events."""
     participant_ids = {event["participant_id"] for event in events if event.get("participant_id")}
@@ -271,6 +317,13 @@ def _participant_records(events: list[dict[str, Any]], run_id: str) -> list[dict
             event for event in participant_events if event["event_type"] == "study_terminated"
         ), None)
         termination_data = termination["event_data"] if termination else {}
+        phase_events = _phase_records([
+            event for event in events
+            if event.get("participant_id") == participant_id
+            or (pairing is not None and event.get("room_id") == pairing.get("room_id")
+                and event["event_type"] in {"phase_started", "phase_completed"})
+        ], {"phase_started", "phase_completed", "phase_ready"})
+        attention_checks = _phase_records(participant_events, {"attention_check_submitted"})
         row = {
             "participant_id": participant_id,
             "prolific_id": verification["event_data"].get("prolific_id") if verification else None,
@@ -291,6 +344,15 @@ def _participant_records(events: list[dict[str, Any]], run_id: str) -> list[dict
             "departure_status": termination_data.get("departure_status"),
             "termination_reason": termination_data.get("reason"),
             "departed_participant_id": termination_data.get("departed_participant_id"),
+            "study_phase_duration_seconds": _interval_total([
+                visit for visit in page_visits if visit["page_name"] == "study-phase"
+            ]),
+            "phase_announcement_duration_seconds": _interval_total([
+                event for event in phase_events if event["event_type"] == "phase_ready"
+            ]),
+            "attention_check_duration_seconds": _interval_total(attention_checks),
+            "phase_events": phase_events,
+            "attention_checks": attention_checks,
         }
         for city_id, _, _ in CANDIDATE_CITIES:
             answer = answers.get(city_id, {})
@@ -317,6 +379,8 @@ def _room_records(events: list[dict[str, Any]], run_id: str) -> list[dict[str, A
         assignments = pairing["event_data"]["participants"]
         interviewer = next(item["participant_id"] for item in assignments if item["role"] == "interviewer")
         interviewee = next(item["participant_id"] for item in assignments if item["role"] == "interviewee")
+        phase_events = _phase_records(room_events, {"phase_started", "phase_completed", "phase_ready"})
+        attention_checks = _phase_records(room_events, {"attention_check_submitted"})
         dialogues = []
         question_categories = {}
         question_heat_ratings = {}
@@ -374,6 +438,15 @@ def _room_records(events: list[dict[str, Any]], run_id: str) -> list[dict[str, A
             ]
             dialogues.append({
                 "dialogue_number": dialogue_number,
+                **{field: started["event_data"].get(field) for field in (
+                    "phase_id", "phase_index", "feedback_enabled", "questions_per_dialogue",
+                )},
+                "attention_checks": [
+                    check for check in attention_checks
+                    if check["dialogue_number"] == dialogue_number
+                    and check["phase_id"] == started["event_data"].get("phase_id")
+                    and check["phase_index"] == started["event_data"].get("phase_index")
+                ],
                 "claim": started["event_data"]["claim"],
                 "ground_truth": started["event_data"]["ground_truth"],
                 "dialogue_duration_seconds": completed.get("duration_seconds"),
@@ -453,10 +526,24 @@ def _room_records(events: list[dict[str, Any]], run_id: str) -> list[dict[str, A
             ),
             "messages": room_messages,
             "dialogues": dialogues,
+            "phase_events": phase_events,
+            "attention_checks": attention_checks,
             "feedback": feedback,
         }
         room_records.append(room_record)
     return room_records
+
+
+def _dialogue_question_count(room: dict[str, Any], dialogue: dict[str, Any]) -> int:
+    """Legacy width falls back to observed turns or ten; never truncate recorded messages."""
+    observed = max((
+        message["turn_number"] for message in room["messages"]
+        if message.get("dialogue_number") == dialogue["dialogue_number"] and not message["is_claim"]
+    ), default=0)
+    recorded = dialogue.get("questions_per_dialogue")
+    if type(recorded) is int and recorded > 0:
+        return max(recorded, observed)
+    return observed or 10
 
 
 def _room_csv_row(room: dict[str, Any], dialogue: dict[str, Any]) -> dict[str, Any]:
@@ -478,7 +565,19 @@ def _room_csv_row(room: dict[str, Any], dialogue: dict[str, Any]) -> dict[str, A
         "correct": dialogue["correct"],
         "interviewer_report_inappropriate": dialogue["interviewer_report_inappropriate"],
         "interviewee_report_inappropriate": dialogue["interviewee_report_inappropriate"],
+        **{field: dialogue.get(field) for field in (
+            "phase_id", "phase_index", "feedback_enabled", "questions_per_dialogue",
+        )},
     }
+    for role in ("interviewer", "interviewee"):
+        # Stable pairing identity selects the role; never trust an event role label alone.
+        check = next((
+            item for item in dialogue.get("attention_checks", [])
+            if item.get("participant_id") == room[f"{role}_participant_id"]
+            and item.get("room_code") == room["room_code"]
+        ), {})
+        for field in ATTENTION_FIELDS:
+            row[f"{role}_attention_check_{field}"] = check.get(field)
     # Pair the separate raw interviewer and interviewee events by the server-assigned turn number.
     turns: dict[int, dict[str, Any]] = {}
     for message in room["messages"]:
@@ -491,7 +590,7 @@ def _room_csv_row(room: dict[str, Any], dialogue: dict[str, Any]) -> dict[str, A
             turn["question_heat_interviewer_message"] = message.get("interviewee_heat_rating")
         elif message["role"] == "interviewee":
             turn["interviewee_message"] = message["message"]
-    for turn_number in range(1, 11):
+    for turn_number in range(1, _dialogue_question_count(room, dialogue) + 1):
         turn = turns.get(turn_number, {})
         row[f"interviewer_message_{turn_number}"] = turn.get("interviewer_message")
         row[f"question_type_interviewer_message_{turn_number}"] = turn.get("question_type_interviewer_message")
@@ -505,7 +604,10 @@ def _write_csv(path: Path, columns: tuple[str, ...], rows: list[dict[str, Any]])
     with path.open("w", encoding="utf-8-sig", newline="") as csv_file:
         writer = csv.DictWriter(csv_file, fieldnames=columns, extrasaction="ignore")
         writer.writeheader()
-        writer.writerows(rows)
+        writer.writerows({
+            key: json.dumps(value, ensure_ascii=False) if isinstance(value, (dict, list)) else value
+            for key, value in row.items()
+        } for row in rows)
     os.chmod(path, 0o600)
 
 
@@ -533,7 +635,11 @@ def export_raw_study(
         for room in room_data
         for dialogue in sorted(room["dialogues"], key=lambda item: item["dialogue_number"])
     ]
-    _write_csv(output / f"{prefix}rooms_{run_id}_{export_stamp}.csv", ROOM_COLUMNS, room_rows)
+    question_count = max((
+        _dialogue_question_count(room, dialogue)
+        for room in room_data for dialogue in room["dialogues"]
+    ), default=10)
+    _write_csv(output / f"{prefix}rooms_{run_id}_{export_stamp}.csv", _room_columns(question_count), room_rows)
 
     participants_json = {"study_run_id": run_id, "exported_at": exported_at, "participants": participant_data}
     rooms_json = {"study_run_id": run_id, "exported_at": exported_at, "rooms": room_data}

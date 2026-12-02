@@ -14,9 +14,6 @@ const messages = getElement<HTMLDivElement>("#chat-messages"); // Container for 
 const emptyState = getElement<HTMLParagraphElement>("#chat-empty"); // Empty state message element
 const typingIndicator = getElement<HTMLParagraphElement>("#chat-typing"); // Typing indicator element 
 const questionProgress = getElement<HTMLDivElement>("#question-progress"); // Question progress container
-const dialogueCounter = getElement<HTMLParagraphElement>("#dialogue-counter"); // Current server-reported dialogue label
-const dialogueProgressTrack = getElement<HTMLDivElement>("#dialogue-progress-track"); // Accessible dialogue progress bar
-const dialogueProgressFill = getElement<HTMLSpanElement>("#dialogue-progress-fill"); // Visual dialogue progress fill
 const questionCounter = getElement<HTMLParagraphElement>("#question-counter"); // Server-provided question progress status
 const questionProgressNote = getElement<HTMLSpanElement>("#question-progress-note"); // Supporting question progress status
 const questionProgressTrack = getElement<HTMLDivElement>("#question-progress-track"); // Accessible progress bar
@@ -519,8 +516,10 @@ if (
         question_heat_turn_number?: number;
         judgement_available?: boolean;
         question_number?: number;
+        questions_per_dialogue: number;
         question_turns_ended?: boolean;
         dialogue_complete?: boolean;
+        next_url?: string | null;
         dialogue_number?: number | null; // Active dialogue number, or null when no claim is active
         report_inappropriate?: boolean; // Only this participant's report for the current dialogue.
         report_available?: boolean;
@@ -531,6 +530,12 @@ if (
       }>(response);
       if (!data) return;
       if (!response.ok) throw new Error(data.error ?? "Could not load messages."); // Throw an error if the response is not OK
+      // Phase navigation takes precedence over completion and all ordinary dialogue fields.
+      if (data.next_url === "/study-phase") {
+        stopActivity();
+        window.location.replace("/study-phase");
+        return;
+      }
       const reportDialogueNumber = Number.isInteger(data.dialogue_number) && data.dialogue_number! > 0
         ? data.dialogue_number!
         : null;
@@ -602,21 +607,16 @@ if (
           questionHeatError.hidden = true;
         }
       }
-      if (Number.isInteger(data.dialogue_number) && data.dialogue_number! >= 1 && data.dialogue_number! <= 10) {
-        const dialogueNumber = data.dialogue_number!;
-        dialogueCounter.textContent = `Dialogue ${dialogueNumber} of 10`;
-        dialogueProgressTrack.setAttribute("aria-valuenow", String(dialogueNumber));
-        dialogueProgressFill.style.width = `${dialogueNumber * 10}%`;
-      } else {
-        dialogueCounter.textContent = "";
-        dialogueProgressTrack.setAttribute("aria-valuenow", "0");
-        dialogueProgressFill.style.width = "0%";
+      const questionTotal = data.questions_per_dialogue;
+      if (!Number.isInteger(questionTotal) || questionTotal < 1) {
+        throw new Error("Could not load question progress. Please refresh this page.");
       }
-      if (Number.isInteger(data.question_number) && data.question_number! >= 1 && data.question_number! <= 10) {
+      questionProgressTrack.setAttribute("aria-valuemax", String(questionTotal));
+      if (Number.isInteger(data.question_number) && data.question_number! >= 1 && data.question_number! <= questionTotal) {
         const questionNumber = data.question_number!;
-        questionProgress.hidden = false;
+        questionProgress.hidden = countdownActive;
         questionProgressTrack.setAttribute("aria-valuenow", String(questionNumber));
-        questionProgressFill.style.width = `${questionNumber * 10}%`;
+        questionProgressFill.style.width = `${questionNumber / questionTotal * 100}%`;
         if (data.question_turns_ended) {
           // Keep the category selector visible if the final answer arrives before its question is categorized.
           form.hidden = role === "interviewer" ? !questionTypePending : !questionHeatPending;
@@ -625,9 +625,9 @@ if (
           }
           questionCounter.textContent = "Questions complete";
           questionProgressNote.textContent = "Please wait for the next step.";
-          questionProgressTrack.setAttribute("aria-label", "All 10 questions completed");
+          questionProgressTrack.setAttribute("aria-label", `All ${questionTotal} questions completed`);
         } else {
-          questionCounter.textContent = `Question ${questionNumber} of 10`;
+          questionCounter.textContent = `Question ${questionNumber} of ${questionTotal}`;
           questionProgressNote.textContent = "";
           questionProgressTrack.setAttribute("aria-label", "Questions completed");
         }

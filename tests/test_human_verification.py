@@ -12,7 +12,7 @@ from urllib.parse import parse_qs
 from werkzeug.datastructures import MultiDict
 
 import server
-from screening_fixtures import retain_eligible_submission
+from screening_fixtures import acknowledge_phase, retain_eligible_submission
 
 
 class HumanVerificationTests(unittest.TestCase):
@@ -217,6 +217,7 @@ class HumanVerificationTests(unittest.TestCase):
         self.assertEqual(first.post("/role-instructions").status_code, 302)
         self.assertEqual(first.get("/dialogue").location, "/role-instructions")
         second.post("/role-instructions")
+        acknowledge_phase(self, (first, second))
         clients_by_role = {}
         for client, participant_id in ((first, "first"), (second, "second")):
             self.assertEqual(client.get("/dialogue").status_code, 200)

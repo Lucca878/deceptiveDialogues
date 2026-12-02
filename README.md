@@ -100,7 +100,13 @@ Once paired, each browser opens `/role-instructions`. The server chooses both ro
 
 **I'm ready** posts to `/role-instructions`; the server records that participant in the room's readiness set under the room lock. Repeated POSTs, refreshes and matching retries do not reset readiness. Until both participants are ready, the ready participant sees only “Waiting for your partner. Please keep this page open.” The page polls the existing `GET /api/rooms/<code>` endpoint, whose `chat_ready` boolean reports whether chat is available; it exposes no partner ID, instruction content or individual readiness flag. Existing `waiting`/`paired` matching semantics remain unchanged. Direct dialogue requests go to matching before pairing, or role instructions before both are ready. Message send/retrieve and typing APIs require both readiness and session-bound membership, returning JSON HTTP 403 otherwise; room-status polling remains available before readiness. Message timestamps remain private, server-generated UTC values.
 
-For local pair testing, use **two separate browser profiles or private contexts** (not two tabs sharing cookies), complete consent and screening, then select **Find a partner** in each. Check the different role placeholders, select **I'm ready** in one and confirm neutral waiting, then select it in the other and confirm both enter chat. Readiness, ownership tokens, rooms, assignments and messages are in memory and disappear on restart. Signed-session binding prevents simple ID swapping but is not durable participant authentication; clearing cookies loses access to an existing assignment, and Prolific identity is still not authenticated. This remains a technical prototype, not a collection-ready study.
+Once both role instructions are acknowledged, both participants must acknowledge the
+initial phase announcement at `/study-phase` before chat opens. Later phase boundaries
+use the same both-ready gate. Optional attention checks follow each phase, including
+the final phase; both participants answer before the next announcement or the feedback
+questionnaire. See the [phase configuration and data contract](#configurable-phases-and-attention-checks-dialogue_v6).
+
+For local pair testing, use **two separate browser profiles or private contexts** (not two tabs sharing cookies), complete consent and screening, then select **Find a partner** in each. Check the different role placeholders, select **I'm ready** in one and confirm neutral waiting, then select it in the other and confirm both reach the initial announcement. Acknowledge it in both profiles to enter chat. Readiness, ownership tokens, rooms, assignments and messages are in memory and disappear on restart. Signed-session binding prevents simple ID swapping but is not durable participant authentication; clearing cookies loses access to an existing assignment, and Prolific identity is still not authenticated. This remains a technical prototype, not a collection-ready study.
 
 ## Project structure
 
@@ -218,7 +224,7 @@ The active collection stores run-specific events and metadata in the configured 
 
 ### Target raw-event design
 
-The run-specific tables, initializer, and raw-derived participant/room exports are implemented. The server buffers `human_verification_completed`, `study_started`, `consent_decided`, `screening_completed`, `instructions_completed`, `page_visit`, `room_paired`, `participant_ready`, `dialogue_started`, `message_sent`, `question_type_assigned`, `question_heat_rated`, `dialogue_report_recorded`, `dialogue_completed`, `judgement_submitted`, `dialogue_continued`, `feedback_submitted`, and `study_completed` events in memory. The message-inactivity contract adds `message_timeout_prompted`, `message_presence_confirmed`, and `study_terminated` (described below). Normal completion batch-saves accumulated events at feedback; the later completion handoff closes any open page interval and saves `study_completed`. Terminated pairs instead save immediately and on later exit/debriefing/handoff actions to the unfinished table. Repeated persistence uses opaque event IDs to avoid duplicate rows.
+The run-specific tables, initializer, and raw-derived participant/room exports are implemented. The server buffers `human_verification_completed`, `study_started`, `consent_decided`, `screening_completed`, `instructions_completed`, `page_visit`, `room_paired`, `participant_ready`, `dialogue_started`, `message_sent`, `question_type_assigned`, `question_heat_rated`, `dialogue_report_recorded`, `dialogue_completed`, `judgement_submitted`, `dialogue_continued`, `feedback_submitted`, and `study_completed` events in memory. The message-inactivity contract adds `message_timeout_prompted`, `message_presence_confirmed`, and `study_terminated`; phases add `phase_started`, `phase_completed`, `phase_ready`, and `attention_check_submitted` (described below). Normal completion batch-saves accumulated events at feedback; the later completion handoff closes any open page interval and saves `study_completed`. Terminated pairs instead save immediately and on later exit/debriefing/handoff actions to the unfinished table. Repeated persistence uses opaque event IDs to avoid duplicate rows.
 
 - Each newly initialized run has three tables: `raw_<run_id>`, `unfinished_<run_id>`, and `metadata_<run_id>`. For the test run these are `raw_test`, `unfinished_test`, and `metadata_test`. Legacy two-table runs remain exportable without migration.
 - The raw table includes `event_id`, `study_run_id`, `participant_id`, `room_id`, `room_code`, `event_type`, `dialogue_number`, `turn_number`, `occurred_at`, `started_at`, `ended_at`, `duration_seconds`, and `event_data`. Fields that do not apply to an event are nullable. `study_run_id` is assigned by the table's default and is not sent by the server.
@@ -231,7 +237,7 @@ The run-specific tables, initializer, and raw-derived participant/room exports a
 - `room_paired` records both stable participant IDs, their assigned roles, the assigned `condition`, `room_id`, and generated `room_code`. `dialogue_started` records `started_at`, `dialogue_number`, and the claim, city ID, truth status, and interviewee participant ID. `message_sent` records the stable actor ID, role, message text, dialogue number, and turn number. `question_type_assigned` records the category and its target message `event_id`; `question_heat_rated` records the interviewee's 1–5 rating against that question. Under `dialogue_v5`, the interviewer may type/send the next question while the interviewee rates the previous question, provided the interviewer's own category is complete. The interviewee must record that rating before typing/sending their next answer; its target remains the previous question even if the next question has arrived. Final judgement still requires the final rating. Message-writing deadlines follow these actionable turns: partner rating does not pause the interviewer, while the interviewee's own rating time is excluded. Event fields and export columns are unchanged. `dialogue_completed` and `judgement_submitted` carry intervals needed for their duration columns; `page_visit` intervals produce participant page-duration totals.
 - The metadata table stores the run ID, creation time, schema and protocol versions, application revision, and an immutable configuration snapshot. The snapshot includes the ordered city candidate IDs, display names, countries, and source path from `config/city_candidates.json`; the allocation method and condition names; and the source path and full text of every condition/role instruction variant. It also records dialogue/question counts, screening version and allowed question types, but never secrets or participant-level assignments.
 - The canonical `export-study` command derives participant and room CSV/JSON files from `raw_<run_id>`, not the legacy tables. The room-wide export remains one row per dialogue, with columns such as `interviewer_message_5`, `question_type_interviewer_message_5`, `question_heat_interviewer_message_5`, and `interviewee_message_5`; `dialogue_number` identifies which dialogue that row represents. Older runs without `question_heat_rated` events export an empty rating cell. Output headers use lowercase `snake_case`, including `prolific_id`, `interviewee_participant_id`, and `judgement`. The separate `export-study-tables` command writes the raw and metadata database tables directly as CSV and JSON.
-- Initialize a **new run ID** with `flask --app server init-study-run --run-id test --config config/study_test.json --protocol-version dialogue_v5`. It creates all three run tables and the immutable effective configuration snapshot. Repeating matching configuration is safe; changed configuration/protocol/schema versions and partial initialization are refused without modifying existing data. No existing-run migration is supported. `RAW_TABLE_SCHEMA_VERSION` remains **1**: the unfinished table uses identical columns, types, nullability, event-ID primary key and table-specific `study_run_id` default, rather than altering the original table. `dialogue_v4` introduced timeouts/termination; `dialogue_v5` permits hot/cold ratings to overlap the next interviewer question. Protocol labels are not runtime feature flags. Earlier runs remain readable and are not relabeled. The explicit `--replace-existing` option **deletes and recreates all three tables and all their events**; development resets only, never retained research data. The development deployment still invokes this destructive reset and must not be used for retained collection data.
+- Initialize a **new run ID**, for example `flask --app server init-study-run --run-id phases_v6 --config config/study_test.json --protocol-version dialogue_v6`, and set the service's `STUDY_RUN_ID` to that same fresh ID before collection. It creates all three run tables and the immutable effective configuration snapshot. Repeating matching configuration is safe; changed configuration/protocol/schema versions and partial initialization are refused without modifying existing data. No existing-run migration is supported. `RAW_TABLE_SCHEMA_VERSION` remains **1**: these changes add events and JSON fields, not table columns. `dialogue_v4` introduced timeouts/termination; `dialogue_v5` permits hot/cold ratings to overlap the next interviewer question; `dialogue_v6` introduces configurable phases, questions and attention checks. Protocol labels are not runtime feature flags. Earlier runs remain readable and are not relabeled. The explicit `--replace-existing` option **deletes and recreates all three tables and all their events**; development resets only, never retained research data. The development deployment still invokes this destructive reset and must not be used for retained collection data.
 - Exports are written directly under `/var/lib/study2/exports/`, with a run ID and timestamp in each filename. The live SQLite database is `/var/lib/study2/study2.sqlite`; table names are inside that database file.
 
 ### Dialogue inappropriate-content reports (`dialogue_v3`)
@@ -376,10 +382,139 @@ rows committed in its atomic batch, returning zero for a duplicate-only retry.
 
 #### New runs only
 
-Start a fresh run ID with `dialogue_v5` for this protocol. Existing runs are not
+Start a fresh run ID with `dialogue_v6` for the current protocol. Existing runs are not
 migrated: `init-study-run` refuses partial table sets and changed immutable metadata,
 leaving existing data untouched. Older runs remain exportable through the normal
 export commands. New runs create all three tables together.
+
+### Configurable phases and attention checks (`dialogue_v6`)
+
+#### Configuration and participant flow
+
+Edit [config/study_test.json](config/study_test.json), the same configuration supplied
+to the runtime and fresh-run initializer:
+
+- `dialogue_count` must remain **10**. Screening still requires at least five visited
+	and five unvisited cities and selects five of each; neither eligibility nor claim
+	balance changes.
+- `questions_per_dialogue` is a required positive integer **N**, enforced by the
+	server and used by the dialogue UI/instructions. Ten is the current default, not
+	a fixed export or runtime limit.
+- `phases` is a required nonempty ordered array. Every item has a unique lowercase
+	`id` (at most 64 characters), positive integer `dialogue_count`,
+	`announcement` mapping every configured condition to nonempty text, `feedback`
+	mapping every configured condition to a boolean, and boolean `attention_check`.
+	Counts **must sum to 10**. Defaults are baseline **2**, training **6**, final **2**.
+	Announcements describe “a few” dialogues; no batch counts are shown to participants.
+- `condition_allocation.conditions.<condition>.feedback_enabled` is the general
+	boolean switch. Effective feedback is this switch **AND** the current phase's
+	`feedback.<condition>`. Defaults allow feedback only in the feedback condition's
+	training phase. Correctness is delivered only to the interviewer after judgement
+	when both switches allow it, never to the control participant or interviewee.
+- `attention_check.prompt` edits the question. `attention_check.distractor_city_ids`
+	edits the dropdown pool and must list at least two unique IDs from
+	[config/city_candidates.json](config/city_candidates.json). The default lists all
+	**20** screening cities. The server adds the actual final claim's city, deduplicates
+	it so it occurs exactly once even when already in the pool, and shuffles options.
+	A custom pool omitting the correct city therefore gains that city for the check.
+
+After initial role readiness, both participants acknowledge the first announcement.
+After each phase, both answer its attention check if enabled. A wrong answer is
+recorded but never blocks continuation or displays an outcome. Both must then
+acknowledge the next announcement; after the final optional check, they proceed to
+the feedback questionnaire. Disabled checks create no answer records. Message-writing
+deadlines do not run during these gates. Missing new phase/question/attention settings
+are rejected by the loader, not supplied by runtime fallback configuration.
+
+Metadata already snapshots the full ordered phase settings, general and per-phase
+feedback switches, attention prompt/pool, question count, candidate cities and
+participant materials, including source/text for
+[app/templates/study_phase.html](app/templates/study_phase.html). Configuration or
+material edits require a **fresh run ID** and `dialogue_v6` initialization; do not
+migrate/relabel an old run or reset retained data. No deployment/reset is part of
+this change. [deploy.sh](deploy.sh) still names `dialogue_v5` and uses a destructive
+development reset; the Lead must address that separately before deployment.
+
+#### Raw event fields
+
+All four events use the existing raw columns and opaque `event_id`, server room
+identity (`room_id`, `room_code`), and server UTC `occurred_at`. `turn_number` is
+null. `phase_index` is **one-based** in the configured phase order.
+
+| Event | When recorded / identity | `event_data` fields and types |
+| --- | --- | --- |
+| `phase_started` | Once when the server creates an announcement gate, before either acknowledgement; room-level (`participant_id` null), `dialogue_number` is the phase's first dialogue. | `phase_id`: string; `phase_index`: integer; `feedback_enabled`: boolean effective general-AND-phase switch. |
+| `phase_completed` | Once when the server observes advancement past the phase's last dialogue, before its optional check; room-level (`participant_id` null), `dialogue_number` is that last dialogue. | `phase_id`: string; `phase_index`: integer; `feedback_enabled`: boolean effective switch. |
+| `phase_ready` | Accepted announcement POST, once per participant per phase; stable `participant_id`, `dialogue_number` is the phase's first dialogue. | `phase_id`: string; `phase_index`: integer; `role`: `interviewer` or `interviewee`. |
+| `attention_check_submitted` | Accepted check POST, once per participant per enabled phase; stable `participant_id`, `dialogue_number` is the phase's last dialogue. | `phase_id`: string; `phase_index`: integer; `role`: string as above; `selected_city_id`: chosen string ID; `correct_city_id`: actual final claim's string city ID; `correct`: boolean comparing those IDs. |
+
+`phase_ready` and `attention_check_submitted` also record `started_at` (server UTC
+at the first successful GET of that participant's gate), `ended_at` and `occurred_at`
+(server UTC at accepted POST), and numeric `duration_seconds` (nonnegative elapsed
+seconds between those boundaries). Refresh does not reset the start; polling does
+not start it. Invalid requests record no accepted action; identical retries do not
+duplicate or overwrite accepted responses. Waiting **after** submitting is outside
+the action interval. Room-level phase boundaries have null interval fields.
+
+`dialogue_started.event_data` additionally records `phase_id` (string), `phase_index`
+(one-based integer), `feedback_enabled` (effective boolean), and
+`questions_per_dialogue` (positive integer N). Existing claim/city/truth/role fields
+remain unchanged. Generic `page_visit.event_data.page_name` includes `study-phase`;
+its page interval is separate from the acknowledgement/answer interval and may
+include subsequent waiting. No attention answer/correctness is sent to the partner,
+and neither participant is shown attention correctness. Private research exports
+retain both chosen and correct city IDs and correctness.
+
+All these events remain buffered with the room and persist through the existing
+normal and unfinished paths. New fields add no immediate durability guarantee;
+restart before persistence can still lose active room data.
+
+#### Derived export contract
+
+- Participant JSON adds `phase_events` (room `phase_started`/`phase_completed` plus
+	that participant's `phase_ready` records) and `attention_checks` (only that
+	participant's submissions). Participant CSV adds columns of the same names,
+	containing JSON arrays, preserving any number of configured phases without
+	fixed phase-specific headers. Room JSON, including combined and per-room files,
+	adds both arrays with **both** participants' actions. Each array entry has
+	`event_id`, `event_type`, nullable `participant_id`, `room_id`, `room_code`,
+	`dialogue_number`, all four timestamp/duration fields, and the event's payload
+	fields listed above. Room phase history includes announcements even if no
+	dialogue has started, and unfinished checks retain whichever answers exist.
+- Participant CSV/JSON adds nullable numeric `study_phase_duration_seconds`
+	(sum of recorded `study-phase` page intervals),
+	`phase_announcement_duration_seconds` (sum of recorded `phase_ready` intervals),
+	and `attention_check_duration_seconds` (sum of recorded check intervals), rounded
+	to three decimals. The page total is not an alias for the two action totals;
+	waiting/navigation can make them differ. No recorded interval means null/blank,
+	not an invented zero.
+- Each dialogue JSON and wide room CSV row adds nullable `phase_id`, `phase_index`,
+	`feedback_enabled`, and `questions_per_dialogue`, copied only from its recorded
+	`dialogue_started`, not reconstructed from today's configuration. Dialogue JSON
+	also adds `attention_checks`, matching phase ID/index and that dialogue number.
+	Thus phase checks appear on the phase's **last dialogue only**.
+- Wide CSV adds `interviewer_attention_check_` and `interviewee_attention_check_`
+	prefixes, each followed by `selected_city_id`, `correct_city_id`, `correct`,
+	`occurred_at`, `started_at`, `ended_at`, and `duration_seconds`. IDs are strings,
+	correctness is a nullable boolean, timestamps are server UTC ISO 8601 and duration
+	is numeric seconds. Stable identities from `room_paired`, not the action's role
+	label alone, select the role columns. Non-check dialogues and missing submissions
+	remain blank; explicit wrong answers are `False`, not blank.
+- The four existing question/message columns repeat from **1 through N** according
+	to the recorded question count, even for an incomplete conversation with no
+	messages. A file uses the maximum required width across its dialogues, with
+	unique headers. Observed turns beyond the recorded count are retained rather
+	than silently dropped. **Legacy raw events only:** when the count is missing,
+	width falls back to the maximum observed turn, or 10 if none exist. The fallback
+	never fills `questions_per_dialogue` or enables missing runtime configuration.
+	Consequently legacy dialogues with fewer than ten observed turns can have fewer
+	than ten question groups; analysis should read headers rather than assume width.
+- Old data with no phase/check fields exports scalar fields as JSON `null` / CSV
+	blank, and histories/check lists as empty arrays (`[]` in CSV). It does not infer
+	feedback-disabled, an incorrect answer, a skipped check or a phase assignment.
+	Explicit booleans retain their values (`True` / `False` in CSV). Raw-table exports
+	need no new columns: event payloads and top-level timing remain intact. Both
+	normal and `--unfinished` exports use this same contract; no tables are migrated.
 
 ### Future configurability roadmap
 
@@ -388,8 +523,8 @@ source of truth for both runtime behavior and the run's metadata snapshot. Curre
 configuration fields should be audited so each is either actually used by the server
 or clearly identified as metadata-only.
 
-- **Condition effects:** Replace condition-name checks with explicit, validated settings—for example, whether interviewer judgement feedback is shown—while keeping participant-facing text configurable per condition and role.
-- **Protocol values:** Centralize dialogue/question counts, allowed question types, screening rules, and room capacity only where the study design intends them to vary.
+- **Condition effects:** General and per-phase feedback switches are now validated settings; extend other condition effects only when approved.
+- **Protocol values:** Questions and phases are configurable; total dialogues remain ten with unchanged five/five claim selection. Extend other values only where the study design intends them to vary.
 - **Validation and privacy:** Reject unsupported methods or settings at startup, and test that configured behavior is enforced server-side without exposing private condition or participant data.
 - **Reproducibility:** Snapshot effective settings and participant-material text for each run so later configuration edits cannot make existing records ambiguous.
 
@@ -545,7 +680,7 @@ Use this runbook for routine collection/export operations.
 1. Initialize run tables (once per run ID).
 
 ```sh
-ssh root@157.90.127.76 "cd /var/www/study2 && sudo -u www-data env TURNSTILE_ENABLED=true STUDY_RUN_ID=test STUDY_DATABASE_URL=sqlite:////var/lib/study2/study2.sqlite .venv/bin/flask --app server init-study-run --run-id test --config config/study_test.json --protocol-version dialogue_v5"
+ssh root@157.90.127.76 "cd /var/www/study2 && sudo -u www-data env TURNSTILE_ENABLED=true STUDY_RUN_ID=phases_v6 STUDY_DATABASE_URL=sqlite:////var/lib/study2/study2.sqlite .venv/bin/flask --app server init-study-run --run-id phases_v6 --config config/study_test.json --protocol-version dialogue_v6"
 ```
 
 2. Verify run tables exist.
@@ -553,6 +688,12 @@ ssh root@157.90.127.76 "cd /var/www/study2 && sudo -u www-data env TURNSTILE_ENA
 The `init-study-run` command in step 1 reports whether all three run tables were initialized
 or already matched their saved configuration. It refuses to modify partial or mismatched
 run metadata.
+
+`phases_v6` is an example **fresh** ID: choose another unused ID if it already exists
+with different metadata. Before collecting, the Lead must separately align the
+service run ID and deployment initializer without invoking a retained-data reset.
+For exports of this run, substitute `phases_v6` for `test` in the earlier commands
+and generated filenames; those earlier examples still target the older test run.
 
 3. Generate and download the latest participant/room export set using the steps in
 	**Download the latest participant/room export set** above.

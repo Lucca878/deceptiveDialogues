@@ -15,7 +15,7 @@ from urllib.request import Request, urlopen
 from random import sample, shuffle
 from pathlib import Path
 
-from flask import Flask, jsonify, redirect, render_template, request, session, url_for
+from flask import Flask, jsonify, redirect, render_template, render_template_string, request, session, url_for
 from markupsafe import Markup
 from sqlalchemy.exc import SQLAlchemyError
 
@@ -74,6 +74,7 @@ STUDY_PAGE_ENDPOINTS = {
     "room": "room",
     "role_instructions": "role-instructions",
     "dialogue": "dialogue",
+    "study_phase": "study-phase",
     "feedback": "feedback",
     "debriefing": "debriefing",
     "study_ended": "study-ended",
@@ -609,13 +610,13 @@ def _actionable_message_owner(room):
     """Called under rooms_lock; rating, category and judgement time are not writing time."""
     claim = room.get("current_claim")
     if (
-        room.get("termination") or not _chat_ready(room) or not claim
+        room.get("termination") or room.get("phase_gate") or not _chat_ready(room) or not claim
         or claim.get("question_turns_ended")
     ):
         return None
     role = room.get("next_speaker")
     if role == "interviewer" and (
-        claim.get("interviewer_question_count", 0) >= 10
+        claim.get("interviewer_question_count", 0) >= STUDY_CONFIGURATION["questions_per_dialogue"]
         or claim.get("pending_question_type_message_id") is not None
     ):
         return None
@@ -754,12 +755,19 @@ def _timeout_retry_response():
 
 def _room_timeout_response(room, code, room_participant_id):
     """Called under rooms_lock only AFTER membership validation, before accepting actions."""
+    _sync_study_phase(room, code.upper())
     _advance_message_timeout(room, code.upper())
     if room.get("termination"):
         if not _persist_unfinished_room(room):
             return _timeout_retry_response()
         status = 200 if request.endpoint in ("get_room_messages", "confirm_message_presence") else 409
         return jsonify(_termination_for_client(room, room_participant_id)), status
+    if room.get("phase_gate") and request.endpoint not in (
+        "room_status", "match_room", "report_inappropriate", "set_question_heat",
+    ):
+        # Gate navigation precedes ordinary message fields; mutations remain unavailable.
+        # Report/rating handlers preserve accepted retries and reject new actions without an active claim.
+        return jsonify(next_url=url_for("study_phase")), 200 if request.method == "GET" else 409
     if request.endpoint in ("send_room_message", "set_typing"):
         timer = room.get("message_timeout")
         if timer and timer["phase"] == "confirmation" and timer["owner"] == room_participant_id:
@@ -840,12 +848,15 @@ def guard_unfinished_study():
             data = request.get_json(silent=True)
             if _get_room_participant_id(data) != pid:
                 return None
+        _sync_study_phase(room, code)
         _advance_message_timeout(room, code)
         if not room.get("termination"):
             return None
         if not _persist_unfinished_room(room):
             return _timeout_retry_response()
         if request.path.startswith("/api/"):
+            if request.endpoint == "study_phase_status":
+                return jsonify(next_url=None, **_termination_for_client(room, pid))
             return jsonify(_termination_for_client(room, pid)), 409
         if request.endpoint not in ("study_ended", "debriefing", "complete_study"):
             return redirect(url_for("study_ended"))
@@ -897,7 +908,7 @@ def _unfinished_page_response(room, code, pid):
 
 def _dialogue_complete(room):
     """Called under rooms_lock; report completion without exposing the claim order."""
-    if room["current_claim"] is not None:
+    if room["current_claim"] is not None or room.get("phase_gate") or not room.get("phases_resolved"):
         return False
     interviewee_room_participant_id = next(
         (room_participant_id for room_participant_id, role in room["participants"].items() if role == "interviewee"),
@@ -942,6 +953,219 @@ def _acknowledge_transition(room, room_participant_id):
         room.pop("transition_pending", None)
 
 
+def _room_condition(room):
+    """Called under rooms_lock; resolve the private interviewer-held assignment."""
+    interviewer = next(pid for pid, role in room["participants"].items() if role == "interviewer")
+    return room["conditions"][interviewer]
+
+
+def _phase_for_dialogue(dialogue_index):
+    """Return the configured phase and one-based index for a zero-based claim index."""
+    boundary = 0
+    for phase_index, phase in enumerate(STUDY_CONFIGURATION["phases"], 1):
+        boundary += phase["dialogue_count"]
+        if dialogue_index < boundary:
+            return phase_index, phase
+    raise ValueError("Dialogue index is outside the configured phases.")
+
+
+def _effective_feedback(room, phase):
+    """Called under rooms_lock; both configured manipulation switches must allow feedback."""
+    condition = _room_condition(room)
+    return (
+        STUDY_CONFIGURATION["condition_allocation"]["conditions"][condition]["feedback_enabled"]
+        and phase["feedback"][condition]
+    )
+
+
+def _sync_study_phase(room, code):
+    """Called under rooms_lock; the sole idempotent creator of phase gates and boundaries."""
+    if room.get("termination") or not _chat_ready(room):
+        return
+    _advance_transition(room, monotonic())
+    if room.get("phase_gate"):
+        return
+    announced = room.setdefault("phases_announced", set())
+    completed = room.setdefault("phases_completed", set())
+    checked = room.setdefault("phases_checked", set())
+    boundary = 0
+    for phase_index, phase in enumerate(STUDY_CONFIGURATION["phases"], 1):
+        start = boundary
+        boundary += phase["dialogue_count"]
+        stage = None
+        if room["current_claim_index"] >= boundary:
+            if phase_index not in completed:
+                room.setdefault("raw_events", []).append(_new_raw_event(
+                    "phase_completed",
+                    {"phase_id": phase["id"], "phase_index": phase_index,
+                     "feedback_enabled": _effective_feedback(room, phase)},
+                    room_id=room["archive_id"], room_code=code, dialogue_number=boundary,
+                    occurred_at=_utc_timestamp(),
+                ))
+                completed.add(phase_index)
+            if phase["attention_check"] and phase_index not in checked:
+                stage = "attention_check"
+        elif phase_index not in announced:
+            stage = "announcement"
+        else:
+            return
+        if stage is None:
+            continue
+        gate = {"phase_id": phase["id"], "phase_index": phase_index, "stage": stage,
+                "dialogue_number": boundary if stage == "attention_check" else start + 1,
+                "submissions": {}, "started_at": {}, "options": []}
+        if stage == "attention_check":
+            # Use the actual completed claim, never a client answer or a reconstructed sample.
+            last_claim = next(claim for claim in room["dialogues"] if claim["dialogue_number"] == boundary)
+            gate["correct_city_id"] = last_claim["city_id"]
+            city_ids = list(dict.fromkeys([
+                last_claim["city_id"], *STUDY_CONFIGURATION["attention_check"]["distractor_city_ids"],
+            ]))
+            names = {city_id: name for city_id, name, _ in CANDIDATE_CITIES}
+            gate["options"] = [{"id": city_id, "name": names[city_id]} for city_id in city_ids]
+            shuffle(gate["options"])
+        else:
+            room.setdefault("raw_events", []).append(_new_raw_event(
+                "phase_started",
+                {"phase_id": phase["id"], "phase_index": phase_index,
+                 "feedback_enabled": _effective_feedback(room, phase)},
+                room_id=room["archive_id"], room_code=code, dialogue_number=start + 1,
+                occurred_at=_utc_timestamp(),
+            ))
+        room["phase_gate"] = gate
+        room.setdefault("phase_gate_history", {})[(phase["id"], stage)] = gate
+        room["message_timeout"] = None
+        room["typing"].clear()
+        # A gate replaces the expired countdown for both browsers, so old acknowledgements cannot strand Continue.
+        for key in ("transition_end", "transition_advanced", "transition_pending"):
+            room.pop(key, None)
+        return
+    room["phases_resolved"] = True
+
+
+def _phase_destination(room):
+    """Called under rooms_lock; navigation targets are exclusively server-whitelisted routes."""
+    if room.get("phase_gate"):
+        return url_for("study_phase")
+    return url_for("feedback") if _dialogue_complete(room) else url_for("dialogue")
+
+
+def _phase_for_client(room, pid, error=None):
+    """Called under rooms_lock; project only this participant's public gate fields."""
+    gate = room["phase_gate"]
+    phase = STUDY_CONFIGURATION["phases"][gate["phase_index"] - 1]
+    return dict(
+        stage=gate["stage"], phase_id=gate["phase_id"],
+        phase_text=phase["announcement"][_room_condition(room)] if gate["stage"] == "announcement" else "",
+        prompt=STUDY_CONFIGURATION["attention_check"]["prompt"],
+        options=[dict(option) for option in gate["options"]],
+        submitted=pid in gate["submissions"], error=error,
+    )
+
+
+@app.route("/study-phase", methods=["GET", "POST"])
+@consent_required
+@screening_required
+@instructions_required
+def study_phase():
+    with rooms_lock:
+        code = session.get("room_code", "")
+        room, pid = _bound_room(code)
+        if room is None or room["participants"][pid] is None:
+            return redirect(url_for("room"))
+        terminal = _unfinished_page_response(room, code, pid)
+        if terminal is not None:
+            return terminal
+        if not _chat_ready(room):
+            return redirect(url_for("role_instructions"))
+        _sync_study_phase(room, code)
+        gate = room.get("phase_gate")
+        error = None
+        response_status = 200
+        if request.method == "POST":
+            phase_ids = request.form.getlist("phase_id")
+            stages = request.form.getlist("stage")
+            if len(phase_ids) != 1 or len(stages) != 1:
+                return "This action is not available.", 400
+            submitted_gate = room.get("phase_gate_history", {}).get((phase_ids[0], stages[0]))
+            if submitted_gate is None or (submitted_gate is not gate and pid not in submitted_gate["submissions"]):
+                return "This action is no longer available.", 409
+            city_ids = request.form.getlist("city_id")
+            if stages[0] == "attention_check" and (len(city_ids) != 1 or not city_ids[0] or len(city_ids[0]) > 128):
+                error, response_status = "Choose one city before continuing.", 400
+            else:
+                answer = city_ids[0] if stages[0] == "attention_check" else True
+                if submitted_gate is not None and pid in submitted_gate["submissions"]:
+                    # Preserve accepted values even if a lost-response retry arrives after the gate resolves.
+                    if submitted_gate["submissions"][pid] != answer:
+                        return "That response has already been recorded.", 409
+                    return redirect(_phase_destination(room))
+                if stages[0] == "attention_check" and answer not in {option["id"] for option in gate["options"]}:
+                    error, response_status = "Choose one city before continuing.", 400
+                elif pid not in gate["started_at"]:
+                    error, response_status = "Open this page before continuing.", 409
+                else:
+                    ended_at = _utc_timestamp()
+                    started_at = gate["started_at"][pid]
+                    data = {"phase_id": gate["phase_id"], "phase_index": gate["phase_index"],
+                            "role": room["participants"][pid]}
+                    event_type = "phase_ready"
+                    if stages[0] == "attention_check":
+                        event_type = "attention_check_submitted"
+                        data.update(selected_city_id=answer, correct_city_id=gate["correct_city_id"],
+                                    correct=answer == gate["correct_city_id"])
+                    room.setdefault("raw_events", []).append(_new_raw_event(
+                        event_type, data, participant_id=room["participant_ids"][pid],
+                        room_id=room["archive_id"], room_code=code,
+                        dialogue_number=gate["dialogue_number"], occurred_at=ended_at,
+                        started_at=started_at, ended_at=ended_at,
+                        duration_seconds=max(0.0, (datetime.fromisoformat(ended_at) - datetime.fromisoformat(started_at)).total_seconds()),
+                    ))
+                    gate["submissions"][pid] = answer
+                    if set(gate["submissions"]) >= set(room["participants"]):
+                        marker = "phases_checked" if stages[0] == "attention_check" else "phases_announced"
+                        room[marker].add(gate["phase_index"])
+                        room["phase_gate"] = None
+                        _sync_study_phase(room, code)
+                    return redirect(_phase_destination(room))
+        if gate is None:
+            if error:
+                return error, response_status
+            return redirect(_phase_destination(room))
+        response = app.make_response(render_template("study_phase.html", **_phase_for_client(room, pid, error)))
+        response.status_code = response_status
+        response.headers["Cache-Control"] = "no-store"
+        if request.method == "GET" and response_status == 200 and pid not in gate["started_at"]:
+            # Refreshes must not reset the answer interval; polling never starts it.
+            gate["started_at"][pid] = _utc_timestamp()
+        return response
+
+
+@app.get("/api/study-phase")
+@consent_required
+@screening_required
+@instructions_required
+def study_phase_status():
+    with rooms_lock:
+        code = session.get("room_code", "")
+        room, pid = _bound_room(code)
+        if room is None:
+            return jsonify(error="This action is not available."), 403
+        if not _chat_ready(room):
+            return jsonify(error="Both participants must be ready."), 403
+        _sync_study_phase(room, code)
+        _advance_message_timeout(room, code)
+        if room.get("termination"):
+            if not _persist_unfinished_room(room):
+                return _timeout_retry_response()
+            return jsonify(next_url=None, **_termination_for_client(room, pid))
+        gate = room.get("phase_gate")
+        same_gate = gate and request.args.get("phase_id") == gate["phase_id"] and request.args.get("stage") == gate["stage"]
+        response = jsonify(next_url=None if same_gate else _phase_destination(room))
+        response.headers["Cache-Control"] = "no-store"
+        return response
+
+
 @app.get("/")
 def landing():
     # Create an opaque per-browser study reference so the landing visit can be timed without storing the cookie.
@@ -964,6 +1188,9 @@ def dialogue():
         if not _chat_ready(room):
             return redirect(url_for("role_instructions"))
         _advance_transition(room, monotonic())
+        _sync_study_phase(room, session["room_code"])
+        if room.get("phase_gate"):
+            return redirect(url_for("study_phase"))
         if _dialogue_complete(room):
             return redirect(url_for("feedback"))
         # If there is no current claim, generate one based on the interviewee's next city and screening answers.
@@ -1038,12 +1265,17 @@ def dialogue():
                 "room_code": session["room_code"],
                 "event_type": "dialogue_started",
                 "dialogue_number": room["current_claim"]["dialogue_id"],
+                "occurred_at": claim_started_at,
                 "started_at": claim_started_at,
                 "event_data": {
                     "role": "interviewee",
                     "city_id": next_city,
                     "claim": claim_message["text"],
                     "ground_truth": room["current_claim"]["truth_status"],
+                    "phase_id": _phase_for_dialogue(room["current_claim_index"])[1]["id"],
+                    "phase_index": _phase_for_dialogue(room["current_claim_index"])[0],
+                    "feedback_enabled": _effective_feedback(room, _phase_for_dialogue(room["current_claim_index"])[1]),
+                    "questions_per_dialogue": STUDY_CONFIGURATION["questions_per_dialogue"],
                 },
             })
             # Initialize the interviewer-question counter for this claim to zero. Store the count in this room's current_claim state, so it resets for each new claim.
@@ -1057,7 +1289,10 @@ def dialogue():
         # Start writing immediately with the claim, even when the owner never polls.
         _sync_message_timeout(room, session["room_code"])
         # Pass this participant's server-derived role into the template so interviewer-only judgement controls are never sent to the interviewee.
-        return render_template("dialogue.html", role=room["participants"][room_participant_id])
+        return render_template(
+            "dialogue.html", role=room["participants"][room_participant_id],
+            questions_per_dialogue=STUDY_CONFIGURATION["questions_per_dialogue"],
+        )
 
 
 @app.get("/debriefing")
@@ -1600,7 +1835,9 @@ def role_instructions():
             "condition_allocation"
         ]["conditions"][condition]["role_instructions"][room["participants"][room_participant_id]]
         # Mark only repository-managed instruction HTML as safe; participant input never enters this value.
-        role_instruction_html = Markup(role_instruction["text"])
+        role_instruction_html = Markup(render_template_string(
+            role_instruction["text"], questions_per_dialogue=STUDY_CONFIGURATION["questions_per_dialogue"],
+        ))
         response = app.make_response(render_template(
             "role_instructions.html",
             role=room["participants"][room_participant_id],
@@ -1774,9 +2011,9 @@ def send_room_message(code): # Handles sending a message to a specific room by a
         if room["current_claim"] is None:
             return jsonify(error="The opening claim must be available before messages can be sent."), 403
         role = room["participants"][room_participant_id]
-        # Before accepting an interviewer message, reject it if this claim already has 10 questions
-        if role == "interviewer" and room["current_claim"]["interviewer_question_count"] >= 10:
-            return jsonify(error="This claim has already received 10 questions from the interviewer."), 403
+        # Enforce the configured limit before accepting another interviewer message.
+        if role == "interviewer" and room["current_claim"]["interviewer_question_count"] >= STUDY_CONFIGURATION["questions_per_dialogue"]:
+            return jsonify(error="This claim has already received all interviewer questions."), 403
         # Do not let an interviewer start another question until the previous one is categorized.
         if (
             role == "interviewer"
@@ -1847,10 +2084,10 @@ def send_room_message(code): # Handles sending a message to a specific room by a
         # If the accepted message is from the interviewer, increment this claim's question count.
         if role == "interviewer":
             room["current_claim"]["interviewer_question_count"] += 1
-        # When question 10 is asked, still allow the interviewee's tenth answer; after that answer, end question turns for this claim.
-        if room["current_claim"]["interviewer_question_count"] >= 10 and role == "interviewee":
+        # The final configured question still requires its answer before the conversation ends.
+        if room["current_claim"]["interviewer_question_count"] >= STUDY_CONFIGURATION["questions_per_dialogue"] and role == "interviewee":
             room["current_claim"]["question_turns_ended"] = True
-            # End conversation timing at the server's acceptance of the tenth answer.
+            # End conversation timing at the server's acceptance of the final answer.
             room["current_claim"]["conversation_ended_at"] = message["timestamp"]
             dialogue_started_at = room["current_claim"].get("started_at")
             dialogue_duration_seconds = 0.0
@@ -1860,7 +2097,7 @@ def send_room_message(code): # Handles sending a message to a specific room by a
                     (datetime.fromisoformat(message["timestamp"]) - datetime.fromisoformat(dialogue_started_at)).total_seconds(),
                 )
             room["current_claim"]["dialogue_duration_seconds"] = dialogue_duration_seconds
-            # Buffer the completed conversation interval at the server-accepted tenth answer.
+            # Buffer the completed conversation interval at the server-accepted final answer.
             room["raw_events"].append(_new_raw_event(
                 "dialogue_completed",
                 {
@@ -2148,8 +2385,8 @@ def report_inappropriate(code):
     return jsonify(ok=True), 201
 
 
-# POST endpoint for the interviewer to submit a true/false judgement and 0–100 confidence after all ten answers; derive the role and active dialogue ID from the bound room, then store the judgement on its current_claim.
-@app.post("/api/rooms/<code>/judgement") # Endpoint for the interviewer to submit a true/false judgement and confidence after all ten answers
+# Accept judgements only after every configured answer and its required category/rating.
+@app.post("/api/rooms/<code>/judgement")
 @consent_required
 @screening_required
 @instructions_required
@@ -2171,7 +2408,7 @@ def submit_judgement(code):
         if room["participants"][room_participant_id] != "interviewer":
             return jsonify(error="Only the interviewer can submit a judgement."), 403
         if room["current_claim"].get("question_turns_ended") is not True:
-            return jsonify(error="All ten questions must be asked before submitting a judgement."), 403
+            return jsonify(error="All questions must be answered before submitting a judgement."), 403
         if room["current_claim"].get("pending_question_type_message_id") is not None:
             return jsonify(error="Categorize the final question before submitting a judgement."), 403
         if room["current_claim"].get("pending_question_heat_event_id") is not None:
@@ -2184,6 +2421,15 @@ def submit_judgement(code):
         if isinstance(confidence, bool) or not isinstance(confidence, (int, float)) or not (0 <= confidence <= 100):
             return jsonify(error="Confidence must be a number between 0 and 100."), 400
 
+        existing = room["current_claim"].get("judgement")
+        if existing is not None:
+            if existing["judgement"] != judgement or existing["confidence"] != confidence:
+                return jsonify(error="That judgement has already been recorded."), 409
+            response_data = {"status": "ok"}
+            # The manipulation requires both the general condition and the current phase switches.
+            if _effective_feedback(room, _phase_for_dialogue(room["current_claim_index"])[1]):
+                response_data["correct"] = existing["correct"]
+            return jsonify(response_data), 200
         judgement_submitted_at = _utc_timestamp()
         truth_status = room["current_claim"].get("truth_status")
         correct = ((judgement == "true") == truth_status)
@@ -2207,19 +2453,11 @@ def submit_judgement(code):
         )
         room.setdefault("raw_events", []).append(judgement_event)
         room["current_claim"]["judgement_event_id"] = judgement_event["event_id"]
-        # only when this room's assigned interviewer is in the feedback condition; never expose it to control.
-        # Determine if the current interviewer is in the feedback condition
-        interviewer_room_participant_id = next(
-            room_participant_id for room_participant_id, role in room["participants"].items() if role == "interviewer"
-        )
-        condition = room.get("conditions", {}).get(interviewer_room_participant_id)
-        if condition == "feedback":
+        # Manipulation: correctness is interviewer-only and needs both condition and phase permission.
+        if _effective_feedback(room, _phase_for_dialogue(room["current_claim_index"])[1]):
             return jsonify(status="ok", correct=correct), 201
         else:
             return jsonify(status="ok"), 201
-        # truth_status = room["current_claim"].get("truth_status")
-        # correct = ((judgement == "true") == truth_status)
-    # This line is now handled within the feedback condition check above
     
 
 @app.post("/api/rooms/<code>/continue") # Advances the claim index after a judgement; only the bound interviewer can perform this action
@@ -2403,14 +2641,14 @@ def get_room_messages(code):
             if pending_question is not None:
                 interviewee_question_heat_turn_number = pending_question["turn_number"]
         if question_turns_ended:
-            question_number = 10
+            question_number = STUDY_CONFIGURATION["questions_per_dialogue"]
         elif question_type_pending:
             # Keep both participants on the question that was sent but is not yet answerable.
             question_number = max(question_count, 1)
         elif room["next_speaker"] == "interviewee":
             question_number = max(question_count, 1)
         else:
-            question_number = min(question_count + 1, 10)
+            question_number = min(question_count + 1, STUDY_CONFIGURATION["questions_per_dialogue"])
         # A participant keeps receiving the completion signal until its page request acknowledges the transition.
         pending = room.get("transition_pending", set())
         transition_complete = transition_expired and room_participant_id in pending
@@ -2452,6 +2690,7 @@ def get_room_messages(code):
         partner_typing=partner_typing,
         can_send=can_send,
         question_number=question_number,
+        questions_per_dialogue=STUDY_CONFIGURATION["questions_per_dialogue"],
         question_turns_ended=question_turns_ended,
         dialogue_complete=dialogue_complete,
         seconds_remaining=seconds_remaining,

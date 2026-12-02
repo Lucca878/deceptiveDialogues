@@ -6,6 +6,18 @@ from secrets import token_hex
 import server
 
 
+def acknowledge_phase(test, clients, code="ROOM01"):
+    """Visit and acknowledge the current announcement through each bound browser."""
+    for client in clients:
+        test.assertEqual(client.get("/study-phase").status_code, 200)
+    gate = server.rooms[code]["phase_gate"]
+    test.assertEqual(gate["stage"], "announcement")
+    data = {"phase_id": gate["phase_id"], "stage": "announcement"}
+    for client in clients:
+        test.assertEqual(client.post("/study-phase", data=data).status_code, 302)
+    test.assertIsNone(server.rooms[code]["phase_gate"])
+
+
 def retain_eligible_submission(client):
     # Avoid 20,000 extra HTTP screenings in the full-capacity matching tests.
     # Real validation and retention are exercised through HTTP in screening tests.

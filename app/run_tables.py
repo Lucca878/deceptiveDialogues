@@ -257,6 +257,12 @@ def load_study_configuration(path: Path) -> dict[str, Any]:
 
     reject_secret_keys(value)
 
+    # Ten claims retain the existing five-visited/five-unvisited screening design.
+    if type(value.get("dialogue_count")) is not int or value["dialogue_count"] != 10:
+        raise click.ClickException("dialogue_count must be 10.")
+    if type(value.get("questions_per_dialogue")) is not int or value["questions_per_dialogue"] < 1:
+        raise click.ClickException("questions_per_dialogue must be a positive integer.")
+
     # Old config files acquire explicit effective defaults in new snapshots, never saved metadata.
     timeout_defaults = {"message_seconds": 30, "confirmation_seconds": 10, "extension_seconds": 20}
     timeouts = value.get("message_timeouts", {})
@@ -298,6 +304,8 @@ def load_study_configuration(path: Path) -> dict[str, Any]:
             raise click.ClickException("Condition names must be lowercase identifiers.")
         if not isinstance(condition, dict):
             raise click.ClickException(f"condition_allocation.conditions.{condition_name} must be an object.")
+        if type(condition.get("feedback_enabled")) is not bool:
+            raise click.ClickException(f"condition_allocation.conditions.{condition_name}.feedback_enabled must be a boolean.")
         role_instructions = condition.get("role_instructions")
         if not isinstance(role_instructions, dict) or set(role_instructions) != role_names:
             raise click.ClickException(
@@ -329,6 +337,43 @@ def load_study_configuration(path: Path) -> dict[str, Any]:
             }
         condition["role_instructions"] = instruction_snapshots
 
+    phases = value.get("phases")
+    if not isinstance(phases, list) or not phases:
+        raise click.ClickException("phases must be a non-empty ordered list.")
+    phase_ids = set()
+    for phase in phases:
+        if not isinstance(phase, dict):
+            raise click.ClickException("Each phase must be an object.")
+        phase_id = phase.get("id")
+        if not isinstance(phase_id, str) or not re.fullmatch(r"[a-z][a-z0-9_]{0,63}", phase_id) or phase_id in phase_ids:
+            raise click.ClickException("Phase ids must be unique lowercase identifiers (max 64 characters).")
+        phase_ids.add(phase_id)
+        if type(phase.get("dialogue_count")) is not int or phase["dialogue_count"] < 1:
+            raise click.ClickException(f"phases.{phase_id}.dialogue_count must be a positive integer.")
+        if type(phase.get("attention_check")) is not bool:
+            raise click.ClickException(f"phases.{phase_id}.attention_check must be a boolean.")
+        for field in ("announcement", "feedback"):
+            mapping = phase.get(field)
+            if not isinstance(mapping, dict) or set(mapping) != set(conditions):
+                raise click.ClickException(f"phases.{phase_id}.{field} must define every configured condition exactly once.")
+        if any(type(enabled) is not bool for enabled in phase["feedback"].values()):
+            raise click.ClickException(f"phases.{phase_id}.feedback values must be booleans.")
+        if any(not isinstance(text, str) or not text.strip() for text in phase["announcement"].values()):
+            raise click.ClickException(f"phases.{phase_id}.announcement values must be non-empty text.")
+    if sum(phase["dialogue_count"] for phase in phases) != 10:
+        raise click.ClickException("Phase dialogue counts must sum to 10.")
+    attention = value.get("attention_check")
+    if not isinstance(attention, dict) or not isinstance(attention.get("prompt"), str) or not attention["prompt"].strip():
+        raise click.ClickException("attention_check.prompt must be non-empty text.")
+    distractors = attention.get("distractor_city_ids")
+    city_ids = {city_id for city_id, _, _ in CANDIDATE_CITIES}
+    if (
+        not isinstance(distractors, list) or len(distractors) < 2
+        or any(not isinstance(city_id, str) or city_id not in city_ids for city_id in distractors)
+        or len(set(distractors)) != len(distractors)
+    ):
+        raise click.ClickException("attention_check.distractor_city_ids must contain at least two unique configured city ids.")
+
     participant_materials = value.get("participant_materials")
     if participant_materials is not None:
         if not isinstance(participant_materials, dict):
@@ -337,7 +382,8 @@ def load_study_configuration(path: Path) -> dict[str, Any]:
         material_paths = dict(participant_materials)
         # Snapshot the rendered exit source without changing the existing role instruction sources.
         material_paths.setdefault("unfinished_study_ended", "app/templates/unfinished_study_ended.html")
-        for material_name in ("consent", "general_instructions", "debriefing", "unfinished_study_ended"):
+        material_paths.setdefault("study_phase", "app/templates/study_phase.html")
+        for material_name in ("consent", "general_instructions", "debriefing", "unfinished_study_ended", "study_phase"):
             material_path = material_paths.get(material_name)
             if not isinstance(material_path, str) or not material_path.strip():
                 raise click.ClickException(f"participant_materials.{material_name} must be a file path.")

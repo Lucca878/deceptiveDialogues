@@ -12,7 +12,7 @@ from sqlalchemy import MetaData, Table, create_engine, select
 
 import server
 from app.database import db
-from app.raw_exports import PARTICIPANT_COLUMNS, ROOM_COLUMNS, export_raw_study, export_run_tables
+from app.raw_exports import PARTICIPANT_COLUMNS, _room_columns, export_raw_study, export_run_tables
 from app.run_tables import initialize_study_run, insert_raw_events, persist_unfinished_raw_events
 from city_candidates import CANDIDATE_CITIES
 
@@ -170,7 +170,7 @@ class RawEventExportTests(unittest.TestCase):
         with room_csv.open(encoding="utf-8-sig", newline="") as source:
             reader = csv.DictReader(source)
             dialogues = list(reader)
-            self.assertEqual(reader.fieldnames, list(ROOM_COLUMNS))
+            self.assertEqual(reader.fieldnames, list(_room_columns(1)))
         self.assertEqual(len(dialogues), 1)
         self.assertEqual(dialogues[0]["interviewer_participant_id"], "participant-interviewer")
         self.assertEqual(dialogues[0]["interviewee_participant_id"], "participant-interviewee")
@@ -596,6 +596,143 @@ class RawEventExportTests(unittest.TestCase):
                     else:
                         self.assertTrue((output / "unfinished_test.json").is_file())
                         self.assertTrue((output / "metadata_test.json").is_file())
+
+    def phase_event(self, identifier, kind, participant_id=None, number=2, **overrides):
+        return {
+            "event_id": identifier, "event_type": kind, "participant_id": participant_id,
+            "room_id": "opaque-room-id", "room_code": "ROOM01", "dialogue_number": number,
+            "occurred_at": "2026-01-01T10:12:07+00:00",
+            "event_data": {"phase_id": "baseline", "phase_index": 1},
+            **overrides,
+        }
+
+    def phase_export(self, extra_events, unfinished=False):
+        if unfinished:
+            persist_unfinished_raw_events(self.engine, "test", self.events + extra_events)
+        else:
+            with self.engine.begin() as connection:
+                insert_raw_events(connection, "test", extra_events)
+        output = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, output)
+        with server.app.app_context():
+            export_raw_study(output, "test", self.engine, unfinished=unfinished)
+        prefix = "unfinished_" if unfinished else ""
+        with next(output.glob(f"{prefix}rooms_test_*.csv")).open(encoding="utf-8-sig", newline="") as source:
+            reader = csv.DictReader(source)
+            rows, headers = list(reader), reader.fieldnames
+        with next(output.glob(f"{prefix}participants_test_*.csv")).open(encoding="utf-8-sig", newline="") as source:
+            participants = {row["participant_id"]: row for row in csv.DictReader(source)}
+        complete = json.loads(next(output.glob(f"{prefix}complete_test_*.json")).read_text())
+        self.assertEqual(stat.S_IMODE(output.stat().st_mode), 0o700)
+        self.assertTrue(all(stat.S_IMODE(path.stat().st_mode) == 0o600 for path in output.iterdir()))
+        if unfinished:
+            self.assertTrue(all(path.name.startswith(prefix) for path in output.iterdir()))
+        return rows, headers, participants, complete
+
+    def phase_fixture(self):
+        facts = {"phase_id": "baseline", "phase_index": 1, "feedback_enabled": False}
+        return [
+            self.phase_event("phase-start", "phase_started", number=1, event_data=facts),
+            self.phase_event("phase-end", "phase_completed", event_data=facts),
+            self.phase_event("phased-claim", "dialogue_started", event_data={
+                **facts, "questions_per_dialogue": 2, "claim": "A synthetic claim about Bristol.",
+                "ground_truth": False, "city_id": "bristol",
+            }),
+            self.phase_event("phase-ready", "phase_ready", "participant-interviewer", number=1,
+                             started_at="2026-01-01T10:12:00+00:00", ended_at="2026-01-01T10:12:03+00:00",
+                             duration_seconds=3.0, event_data={"phase_id": "baseline", "phase_index": 1, "role": "interviewer"}),
+            self.phase_event("check-interviewer", "attention_check_submitted", "participant-interviewer",
+                             started_at="2026-01-01T10:12:07+00:00", ended_at="2026-01-01T10:12:07+00:00",
+                             duration_seconds=0.0, event_data={
+                                 "phase_id": "baseline", "phase_index": 1,
+                                 # Pairing identity, not this deliberately wrong label, selects the CSV role.
+                                 "role": "interviewee", "selected_city_id": "derby",
+                                 "correct_city_id": "bristol", "correct": False,
+                             }),
+            self.phase_event("phase-page", "page_visit", "participant-interviewer",
+                             started_at="2026-01-01T10:12:00+00:00", ended_at="2026-01-01T10:12:15+00:00",
+                             duration_seconds=15.0, event_data={"page_name": "study-phase"}),
+        ]
+
+    def test_phase_exports_preserve_partial_checks_zero_timing_and_identity_in_both_stores(self):
+        for unfinished in (False, True):
+            with self.subTest(unfinished=unfinished):
+                rows, headers, participants, complete = self.phase_export(self.phase_fixture(), unfinished)
+                self.assertIn("interviewer_message_2", headers)
+                self.assertNotIn("interviewer_message_3", headers)
+                legacy, phased = sorted(rows, key=lambda row: int(row["dialogue_number"]))
+                self.assertEqual(phased["phase_id"], "baseline")
+                self.assertEqual(phased["phase_index"], "1")
+                self.assertEqual(phased["feedback_enabled"], "False")
+                self.assertEqual(phased["questions_per_dialogue"], "2")
+                self.assertEqual(phased["interviewer_attention_check_selected_city_id"], "derby")
+                self.assertEqual(phased["interviewer_attention_check_correct_city_id"], "bristol")
+                self.assertEqual(phased["interviewer_attention_check_correct"], "False")
+                self.assertEqual(phased["interviewer_attention_check_duration_seconds"], "0.0")
+                self.assertEqual(phased["interviewer_attention_check_occurred_at"], "2026-01-01T10:12:07")
+                for field in ("selected_city_id", "correct_city_id", "correct", "occurred_at", "started_at", "ended_at", "duration_seconds"):
+                    self.assertEqual(phased[f"interviewee_attention_check_{field}"], "")
+                    self.assertEqual(legacy[f"interviewer_attention_check_{field}"], "")
+                interviewer = participants["participant-interviewer"]
+                interviewee = participants["participant-interviewee"]
+                self.assertEqual(interviewer["study_phase_duration_seconds"], "15.0")
+                self.assertEqual(interviewer["phase_announcement_duration_seconds"], "3.0")
+                self.assertEqual(interviewer["attention_check_duration_seconds"], "0.0")
+                self.assertEqual(interviewee["attention_check_duration_seconds"], "")
+                self.assertEqual(json.loads(interviewee["attention_checks"]), [])
+                self.assertEqual(len(json.loads(interviewer["attention_checks"])), 1)
+                records = {record["participant_id"]: record for record in complete["participants"]}
+                self.assertIsNone(records["participant-interviewee"]["attention_check_duration_seconds"])
+                self.assertEqual(records["participant-interviewer"]["attention_check_duration_seconds"], 0.0)
+                room = complete["rooms"][0]
+                self.assertEqual(len(room["phase_events"]), 3)
+                self.assertEqual(len(records["participant-interviewer"]["phase_events"]), 3)
+                self.assertEqual(len(records["participant-interviewee"]["phase_events"]), 2)
+                by_number = {dialogue["dialogue_number"]: dialogue for dialogue in room["dialogues"]}
+                self.assertEqual(by_number[1]["attention_checks"], [])
+                self.assertEqual(len(by_number[2]["attention_checks"]), 1)
+                self.assertIs(by_number[2]["attention_checks"][0]["correct"], False)
+
+    def test_legacy_phase_fields_remain_null_and_absent_timing_is_not_zero(self):
+        rows, _, participants, complete = self.phase_export([])
+        dialogue = complete["rooms"][0]["dialogues"][0]
+        for field in ("phase_id", "phase_index", "feedback_enabled", "questions_per_dialogue"):
+            self.assertIsNone(dialogue[field])
+            self.assertEqual(rows[0][field], "")
+        for participant in complete["participants"]:
+            self.assertEqual(participant["phase_events"], [])
+            self.assertEqual(participant["attention_checks"], [])
+            for field in ("study_phase_duration_seconds", "phase_announcement_duration_seconds", "attention_check_duration_seconds"):
+                self.assertIsNone(participant[field])
+                self.assertEqual(participants[participant["participant_id"]][field], "")
+
+    def test_dynamic_question_columns_keep_observed_turns_and_use_recorded_not_runtime_n(self):
+        events = self.phase_fixture()
+        for number in (3, 12):
+            events.append(self.phase_event(f"observed-{number}", "message_sent", "participant-interviewer",
+                                           turn_number=number, event_data={
+                                               "role": "interviewer", "message": f"Observed question {number}?",
+                                           }))
+        with patch.dict(server.STUDY_CONFIGURATION, questions_per_dialogue=1):
+            rows, headers, _, complete = self.phase_export(events)
+        self.assertIn("interviewer_message_12", headers)
+        self.assertIn("interviewee_message_12", headers)
+        self.assertNotIn("interviewer_message_13", headers)
+        row = next(row for row in rows if row["dialogue_number"] == "2")
+        self.assertEqual(row["questions_per_dialogue"], "2")
+        self.assertEqual(row["interviewer_message_12"], "Observed question 12?")
+        self.assertEqual(row["interviewer_message_3"], "Observed question 3?")
+        self.assertEqual(row["interviewer_message_2"], "")
+        dialogue = next(dialogue for dialogue in complete["rooms"][0]["dialogues"] if dialogue["dialogue_number"] == 2)
+        self.assertEqual(len(dialogue["turns"]), 2)
+
+    def test_legacy_empty_dialogue_keeps_ten_question_columns(self):
+        rows, headers, _, _ = self.phase_export([
+            self.phase_event("legacy-empty", "dialogue_started", event_data={"claim": "Legacy claim", "ground_truth": True}),
+        ])
+        self.assertIn("interviewer_message_10", headers)
+        self.assertNotIn("interviewer_message_11", headers)
+        self.assertEqual(next(row for row in rows if row["dialogue_number"] == "2")["interviewer_message_10"], "")
 
 
 if __name__ == "__main__":

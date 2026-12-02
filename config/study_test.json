@@ -1,6 +1,47 @@
 {
   "dialogue_count": 10,
   "questions_per_dialogue": 10,
+  "phases": [
+    {
+      "id": "baseline",
+      "dialogue_count": 2,
+      "announcement": {
+        "feedback": "You will now start with a few dialogues. You will not receive feedback on your judgements during these dialogues.",
+        "control": "You will now start with a few dialogues."
+      },
+      "feedback": {"feedback": false, "control": false},
+      "attention_check": true
+    },
+    {
+      "id": "training",
+      "dialogue_count": 6,
+      "announcement": {
+        "feedback": "You will now complete a few more dialogues. The interviewer will now receive feedback on whether each judgement was correct.",
+        "control": "You will now complete a few more dialogues."
+      },
+      "feedback": {"feedback": true, "control": false},
+      "attention_check": true
+    },
+    {
+      "id": "final",
+      "dialogue_count": 2,
+      "announcement": {
+        "feedback": "You will now complete a few more dialogues. The interviewer will no longer receive feedback on whether judgements were correct.",
+        "control": "You will now complete a few more dialogues."
+      },
+      "feedback": {"feedback": false, "control": false},
+      "attention_check": true
+    }
+  ],
+  "attention_check": {
+    "prompt": "Which city was mentioned in the claim in the dialogue you just completed?",
+    "distractor_city_ids": [
+      "liverpool", "bristol", "leicester", "coventry", "wakefield",
+      "nottingham", "newcastle-upon-tyne", "doncaster", "milton-keynes", "salford",
+      "sunderland", "brighton-and-hove", "wolverhampton", "kingston-upon-hull", "plymouth",
+      "derby", "stoke-on-trent", "southampton", "peterborough", "westminster"
+    ]
+  },
   "message_timeouts": {
     "message_seconds": 30,
     "confirmation_seconds": 10,
@@ -18,12 +59,14 @@
     "method": "equal_random_choice",
     "conditions": {
       "feedback": {
+        "feedback_enabled": true,
         "role_instructions": {
           "interviewer": "app/templates/participant_materials/role_instructions/interviewer_feedback.html",
           "interviewee": "app/templates/participant_materials/role_instructions/interviewee_feedback.html"
         }
       },
       "control": {
+        "feedback_enabled": false,
         "role_instructions": {
           "interviewer": "app/templates/participant_materials/role_instructions/interviewer_control.html",
           "interviewee": "app/templates/participant_materials/role_instructions/interviewee_control.html"

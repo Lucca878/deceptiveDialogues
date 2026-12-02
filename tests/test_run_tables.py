@@ -1,9 +1,11 @@
 import json
+from copy import deepcopy
 from pathlib import Path
 import tempfile
 import unittest
 from unittest.mock import patch
 
+import click
 from sqlalchemy import create_engine, inspect, select, text
 
 from app.run_tables import (
@@ -145,7 +147,8 @@ class RunTableInitializationTests(unittest.TestCase):
         self.assertEqual(loaded["candidate_cities_source"], CANDIDATE_CITIES_SOURCE)
         self.assertEqual(loaded["candidate_cities"], expected_cities)
         materials = loaded["participant_materials"]
-        self.assertEqual(set(materials), {"consent", "general_instructions", "debriefing", "unfinished_study_ended"})
+        self.assertEqual(set(materials), {"consent", "general_instructions", "debriefing", "unfinished_study_ended", "study_phase"})
+        self.assertEqual(materials["study_phase"]["text"], Path(materials["study_phase"]["source"]).read_text().strip())
         self.assertEqual(materials["unfinished_study_ended"]["text"], Path(materials["unfinished_study_ended"]["source"]).read_text().strip())
         self.assertEqual(loaded["message_timeouts"], {"message_seconds": 30, "confirmation_seconds": 10, "extension_seconds": 20})
         self.assertIn("By clicking", materials["consent"]["text"])
@@ -168,6 +171,15 @@ class RunTableInitializationTests(unittest.TestCase):
             )).scalar_one())
         self.assertEqual(saved_configuration["candidate_cities"], expected_cities)
         self.assertEqual(saved_configuration["condition_allocation"], loaded["condition_allocation"])
+        self.assertEqual(saved_configuration["phases"], loaded["phases"])
+        self.assertEqual(saved_configuration["attention_check"], loaded["attention_check"])
+        self.assertEqual(saved_configuration["participant_materials"]["study_phase"], materials["study_phase"])
+        self.assertEqual([phase["dialogue_count"] for phase in loaded["phases"]], [2, 6, 2])
+        self.assertEqual([phase["feedback"] for phase in loaded["phases"]], [
+            {"feedback": False, "control": False},
+            {"feedback": True, "control": False},
+            {"feedback": False, "control": False},
+        ])
 
     def test_sample_targets_must_be_non_negative_or_null(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -225,6 +237,87 @@ class RunTableInitializationTests(unittest.TestCase):
             saved = connection.execute(select(metadata)).mappings().one()
         self.assertEqual(saved["protocol_version"], "dialogue_v4")
         self.assertEqual(saved["configuration"]["message_timeouts"], loaded["message_timeouts"])
+
+    def test_phase_layout_and_question_count_are_configurable_but_total_stays_ten(self):
+        value = json.loads(Path("config/study_test.json").read_text())
+        value["questions_per_dialogue"] = 3
+        value["phases"] = [
+            {**deepcopy(value["phases"][1]), "id": "practice", "dialogue_count": 7, "attention_check": False},
+            {**deepcopy(value["phases"][0]), "id": "assessment", "dialogue_count": 3},
+        ]
+        loaded = self.load_configuration(value)
+        self.assertEqual(loaded["questions_per_dialogue"], 3)
+        self.assertEqual(loaded["phases"], value["phases"])
+        initialize_study_run(self.engine, "test", loaded, "dialogue_v5")
+        changed = deepcopy(loaded)
+        changed["phases"][0]["feedback"]["feedback"] = False
+        with self.assertRaisesRegex(ValueError, "immutable metadata"):
+            initialize_study_run(self.engine, "test", changed, "dialogue_v5")
+
+    def test_new_phase_configuration_fields_are_required_without_legacy_defaults(self):
+        original = json.loads(Path("config/study_test.json").read_text())
+        for field in ("dialogue_count", "questions_per_dialogue", "phases", "attention_check"):
+            with self.subTest(field=field):
+                value = deepcopy(original)
+                del value[field]
+                with self.assertRaises(click.ClickException):
+                    self.load_configuration(value)
+        for field in ("id", "dialogue_count", "announcement", "feedback", "attention_check"):
+            with self.subTest(phase_field=field):
+                value = deepcopy(original)
+                del value["phases"][0][field]
+                with self.assertRaises(click.ClickException):
+                    self.load_configuration(value)
+        value = deepcopy(original)
+        del value["condition_allocation"]["conditions"]["feedback"]["feedback_enabled"]
+        with self.assertRaisesRegex(click.ClickException, "feedback_enabled"):
+            self.load_configuration(value)
+
+    def test_configuration_rejects_non_integer_totals_and_question_counts(self):
+        original = json.loads(Path("config/study_test.json").read_text())
+        for field, invalid_values in (
+            ("dialogue_count", (True, 9, 11, 10.0, "10", None)),
+            ("questions_per_dialogue", (True, False, 0, -1, 2.0, "2", None)),
+        ):
+            for value in invalid_values:
+                with self.subTest(field=field, value=value), self.assertRaisesRegex(click.ClickException, field):
+                    self.load_configuration({**original, field: value})
+
+    def test_phase_validation_rejects_invalid_shapes_maps_ids_and_counts(self):
+        original = json.loads(Path("config/study_test.json").read_text())
+        invalid = [None, {}, [], [None]]
+        for field, values in (
+            ("id", ("baseline", "Bad id", "x" * 65, None)),
+            ("dialogue_count", (True, 0, -1, 6.0, "6", 5)),
+            ("attention_check", (1, "true", None)),
+            ("feedback", ({"feedback": True}, {"feedback": True, "control": False, "extra": False},
+                          {"feedback": 1, "control": False}, None)),
+            ("announcement", ({"feedback": "Text"}, {"feedback": "Text", "control": " "},
+                              {"feedback": 3, "control": "Text"}, None)),
+        ):
+            for value in values:
+                phases = deepcopy(original["phases"])
+                phases[1][field] = value
+                invalid.append(phases)
+        for phases in invalid:
+            with self.subTest(phases=phases), self.assertRaises(click.ClickException):
+                self.load_configuration({**original, "phases": phases})
+
+    def test_attention_distractors_and_condition_feedback_are_strictly_validated(self):
+        original = json.loads(Path("config/study_test.json").read_text())
+        invalid = [None, [], {}, {"prompt": "", "distractor_city_ids": ["bristol", "derby"]}]
+        invalid.extend({"prompt": "City?", "distractor_city_ids": cities} for cities in (
+            None, "bristol", [], ["bristol"], ["bristol", "bristol"],
+            ["bristol", "unknown"], ["bristol", True], ["bristol", []],
+        ))
+        for attention in invalid:
+            with self.subTest(attention=attention), self.assertRaisesRegex(click.ClickException, "attention_check"):
+                self.load_configuration({**original, "attention_check": attention})
+        for enabled in (None, 0, 1, "false", []):
+            value = deepcopy(original)
+            value["condition_allocation"]["conditions"]["control"]["feedback_enabled"] = enabled
+            with self.subTest(enabled=enabled), self.assertRaisesRegex(click.ClickException, "feedback_enabled"):
+                self.load_configuration(value)
 
     def test_timeout_configuration_rejects_unknown_shapes_and_non_integer_durations(self):
         value = json.loads(Path("config/study_test.json").read_text())

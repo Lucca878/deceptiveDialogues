@@ -7,6 +7,7 @@ from unittest.mock import patch
 from werkzeug.datastructures import MultiDict
 
 import server
+from screening_fixtures import acknowledge_phase
 
 
 EXPECTED_CITIES = (
@@ -93,11 +94,13 @@ class TravelScreeningTests(unittest.TestCase):
         return data
 
     def assert_all_gates_blocked(self, destination):
-        for path in ("/room", "/dialogue", "/role-instructions"):
+        for path in ("/room", "/dialogue", "/role-instructions", "/study-phase"):
             self.assert_redirect(self.client.get(path), destination)
         self.assert_redirect(self.client.post("/role-instructions"), destination)
+        self.assert_redirect(self.client.post("/study-phase"), destination)
         for method, path in (
             ("POST", "/api/rooms"),
+            ("GET", "/api/study-phase"),
             ("GET", "/api/rooms/ROOM01?room_participant_id=test"),
             ("POST", "/api/rooms/ROOM01/messages"),
             ("GET", "/api/rooms/ROOM01/messages?room_participant_id=test"),
@@ -403,6 +406,7 @@ class TravelScreeningTests(unittest.TestCase):
             self.assertEqual(set(status), {"code", "status", "role", "chat_ready"})
             roles[status["role"]] = (client, pid)
             client.post("/role-instructions")
+        acknowledge_phase(self, (first, second))
         for client, _ in ((first, "first"), (second, "second")):
             self.assertEqual(client.get("/dialogue").status_code, 200)
         interviewer, interviewer_id = roles["interviewer"]
@@ -421,7 +425,7 @@ class TravelScreeningTests(unittest.TestCase):
         self.assertEqual(assigned_category.status_code, 200)
         for client, pid in ((first, "first"), (second, "second")):
             received = client.get(f"/api/rooms/ROOM01/messages?room_participant_id={pid}").get_json()
-            expected_keys = {"message_timeout", "messages", "partner_typing", "can_send", "question_number", "question_turns_ended", "dialogue_complete", "seconds_remaining", "transition_complete", "dialogue_number", "report_inappropriate", "report_available"}
+            expected_keys = {"message_timeout", "messages", "partner_typing", "can_send", "question_number", "questions_per_dialogue", "question_turns_ended", "dialogue_complete", "seconds_remaining", "transition_complete", "dialogue_number", "report_inappropriate", "report_available"}
             if pid == interviewer_id:
                 expected_keys.add("judgement_available")
             self.assertEqual(set(received), expected_keys)

@@ -10,10 +10,22 @@ from sqlalchemy import MetaData, Table, select, text
 import server
 from app.database import db
 from app.run_tables import initialize_study_run
+from screening_fixtures import acknowledge_phase
 
 
 class RoleReadinessTests(unittest.TestCase):
     def setUp(self):
+        # Existing turn/feedback tests intentionally use one phase with the original
+        # condition manipulation. Dedicated phase tests exercise the default layout.
+        study = deepcopy(server.STUDY_CONFIGURATION)
+        study["phases"] = [{
+            "id": "protocol", "dialogue_count": 10, "attention_check": False,
+            "announcement": {name: "A few conversations." for name in study["condition_allocation"]["conditions"]},
+            "feedback": {name: name == "feedback" for name in study["condition_allocation"]["conditions"]},
+        }]
+        configuration = patch.object(server, "STUDY_CONFIGURATION", study)
+        configuration.start()
+        self.addCleanup(configuration.stop)
         config = patch.dict(server.app.config, TURNSTILE_ENABLED=False, TIMEOUT_SWEEPER_ENABLED=False)
         config.start()
         self.addCleanup(config.stop)
@@ -76,6 +88,7 @@ class RoleReadinessTests(unittest.TestCase):
         self.pair()
         room = server.rooms["ROOM01"]
         room["ready"].update(room["participants"])
+        acknowledge_phase(self, (self.first, self.second))
         room["current_claim_index"] = 10
         room["current_claim"] = None
         room["next_speaker"] = None
@@ -86,6 +99,7 @@ class RoleReadinessTests(unittest.TestCase):
         self.pair()
         room = server.rooms["ROOM01"]
         room["ready"].update(room["participants"])
+        acknowledge_phase(self, (self.first, self.second))
         interviewer_id = next(
             pid for pid, role in room["participants"].items() if role == "interviewer"
         )
@@ -208,6 +222,7 @@ class RoleReadinessTests(unittest.TestCase):
         room = server.rooms["ROOM01"]
         room["ready"].update(room["participants"])
         clients = {"first": self.first, "second": self.second}
+        acknowledge_phase(self, tuple(clients.values()))
         for client in clients.values():
             self.assertEqual(client.get("/dialogue").status_code, 200)
         interviewer_id = next(
@@ -651,6 +666,7 @@ class RoleReadinessTests(unittest.TestCase):
         room = server.rooms["ROOM01"]
         room["ready"].update(room["participants"])
         clients = {"first": self.first, "second": self.second}
+        acknowledge_phase(self, tuple(clients.values()))
         interviewer_id = next(pid for pid, role in room["participants"].items() if role == "interviewer")
         interviewee_id = next(pid for pid, role in room["participants"].items() if role == "interviewee")
         for client in clients.values():
@@ -661,7 +677,7 @@ class RoleReadinessTests(unittest.TestCase):
         room["current_claim"]["question_turns_ended"] = True
         room["current_claim"]["judgement"] = {"judgement": "true", "confidence": 80, "correct": True}
 
-        with patch("server.monotonic", side_effect=[100.0, 101.0, 101.0, 104.0, 104.0, 104.0, 104.0]):
+        with patch("server.monotonic", return_value=100.0) as clock:
             continued = clients[interviewer_id].post(
                 "/api/rooms/ROOM01/continue",
                 json={"room_participant_id": interviewer_id},
@@ -670,6 +686,7 @@ class RoleReadinessTests(unittest.TestCase):
             self.assertEqual(room["current_claim_index"], 9)
             self.assertIsNotNone(room["current_claim"])
 
+            clock.return_value = 101.0
             countdown = clients[interviewee_id].get(
                 f"/api/rooms/ROOM01/messages?room_participant_id={interviewee_id}"
             ).get_json()
@@ -683,6 +700,7 @@ class RoleReadinessTests(unittest.TestCase):
             self.assertEqual(interviewer_countdown["seconds_remaining"], countdown["seconds_remaining"])
             self.assertEqual(interviewer_countdown["dialogue_number"], countdown["dialogue_number"])
 
+            clock.return_value = 104.0
             for participant_id, client in clients.items():
                 with self.subTest(participant_id=participant_id):
                     poll = client.get(f"/api/rooms/ROOM01/messages?room_participant_id={participant_id}")
@@ -1301,6 +1319,7 @@ class RoleReadinessTests(unittest.TestCase):
         self.pair()
         room = server.rooms["ROOM01"]
         room["ready"].update(room["participants"])
+        acknowledge_phase(self, (self.first, self.second))
         for client in (self.first, self.second):
             self.assertEqual(client.get("/dialogue").status_code, 200)
         interviewer_id = next(pid for pid, role in room["participants"].items() if role == "interviewer")
@@ -1425,6 +1444,7 @@ class RoleReadinessTests(unittest.TestCase):
             [event["event_data"]["role"] for event in ready_events],
             ["interviewer", "interviewee"],
         )
+        acknowledge_phase(self, (self.first, self.second))
         for client, pid in ((self.first, "first"), (self.second, "second")):
             early_typing = client.post(
                 "/api/rooms/ROOM01/typing",
@@ -1449,8 +1469,8 @@ class RoleReadinessTests(unittest.TestCase):
             self.assertEqual(client.get("/role-instructions").location, "/dialogue")
             dialogue_response = client.get("/dialogue")
             self.assertEqual(dialogue_response.status_code, 200)
-            self.assertIn(b'id="dialogue-counter"', dialogue_response.data)
-            self.assertIn(b'id="dialogue-progress-track"', dialogue_response.data)
+            self.assertNotIn(b'id="dialogue-counter"', dialogue_response.data)
+            self.assertNotIn(b'id="dialogue-progress-track"', dialogue_response.data)
             self.assertIn(b'id="question-counter"', dialogue_response.data)
             self.assertIn(b'id="transition-countdown-label"', dialogue_response.data)
             self.assertIn(b'id="transition-countdown"', dialogue_response.data)
