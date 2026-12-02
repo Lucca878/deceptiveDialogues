@@ -4,7 +4,7 @@ import unittest
 from unittest.mock import patch
 
 import server
-from screening_fixtures import acknowledge_phase, retain_eligible_submission
+from screening_fixtures import assert_initial_phase_acknowledged, retain_eligible_submission
 
 
 class RoomMatchingTests(unittest.TestCase):
@@ -137,7 +137,7 @@ class RoomMatchingTests(unittest.TestCase):
         partner.post("/api/rooms", json={"room_participant_id": "second"})
         client.post("/role-instructions")
         partner.post("/role-instructions")
-        acknowledge_phase(self, (client, partner))
+        assert_initial_phase_acknowledged(self, (client, partner))
         self.assertEqual(client.get("/dialogue").status_code, 200)
         # Room roles are random; send from the interviewer, who owns the first turn.
         first_status = client.get("/api/rooms/ROOM01?room_participant_id=first").get_json()

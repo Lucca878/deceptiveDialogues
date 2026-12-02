@@ -100,13 +100,14 @@ Once paired, each browser opens `/role-instructions`. The server chooses both ro
 
 **I'm ready** posts to `/role-instructions`; the server records that participant in the room's readiness set under the room lock. Repeated POSTs, refreshes and matching retries do not reset readiness. Until both participants are ready, the ready participant sees only “Waiting for your partner. Please keep this page open.” The page polls the existing `GET /api/rooms/<code>` endpoint, whose `chat_ready` boolean reports whether chat is available; it exposes no partner ID, instruction content or individual readiness flag. Existing `waiting`/`paired` matching semantics remain unchanged. Direct dialogue requests go to matching before pairing, or role instructions before both are ready. Message send/retrieve and typing APIs require both readiness and session-bound membership, returning JSON HTTP 403 otherwise; room-status polling remains available before readiness. Message timestamps remain private, server-generated UTC values.
 
-Once both role instructions are acknowledged, both participants must acknowledge the
-initial phase announcement at `/study-phase` before chat opens. Later phase boundaries
-use the same both-ready gate. Optional attention checks follow each phase, including
+The initial phase announcement is included in `/role-instructions`; the existing
+**I'm ready** click acknowledges it too. Chat opens when both participants are ready,
+without a separate initial announcement page. Later phase boundaries
+use `/study-phase` with a both-ready gate. Optional attention checks follow each phase, including
 the final phase; both participants answer before the next announcement or the feedback
 questionnaire. See the [phase configuration and data contract](#configurable-phases-and-attention-checks-dialogue_v6).
 
-For local pair testing, use **two separate browser profiles or private contexts** (not two tabs sharing cookies), complete consent and screening, then select **Find a partner** in each. Check the different role placeholders, select **I'm ready** in one and confirm neutral waiting, then select it in the other and confirm both reach the initial announcement. Acknowledge it in both profiles to enter chat. Readiness, ownership tokens, rooms, assignments and messages are in memory and disappear on restart. Signed-session binding prevents simple ID swapping but is not durable participant authentication; clearing cookies loses access to an existing assignment, and Prolific identity is still not authenticated. This remains a technical prototype, not a collection-ready study.
+For local pair testing, use **two separate browser profiles or private contexts** (not two tabs sharing cookies), complete consent and screening, then select **Find a partner** in each. Check the role instructions and integrated first-phase wording, select **I'm ready** in one and confirm neutral waiting, then select it in the other and confirm both enter chat directly. Readiness, ownership tokens, rooms, assignments and messages are in memory and disappear on restart. Signed-session binding prevents simple ID swapping but is not durable participant authentication; clearing cookies loses access to an existing assignment, and Prolific identity is still not authenticated. This remains a technical prototype, not a collection-ready study.
 
 ## Project structure
 
@@ -418,7 +419,8 @@ to the runtime and fresh-run initializer:
 	it so it occurs exactly once even when already in the pool, and shuffles options.
 	A custom pool omitting the correct city therefore gains that city for the check.
 
-After initial role readiness, both participants acknowledge the first announcement.
+The first announcement appears within role instructions; both participants acknowledge
+it with their existing **I'm ready** click, without an additional page.
 After each phase, both answer its attention check if enabled. A wrong answer is
 recorded but never blocks continuation or displays an outcome. Both must then
 acknowledge the next announcement; after the final optional check, they proceed to
@@ -432,8 +434,8 @@ participant materials, including source/text for
 [app/templates/study_phase.html](app/templates/study_phase.html). Configuration or
 material edits require a **fresh run ID** and `dialogue_v6` initialization; do not
 migrate/relabel an old run or reset retained data. No deployment/reset is part of
-this change. [deploy.sh](deploy.sh) still names `dialogue_v5` and uses a destructive
-development reset; the Lead must address that separately before deployment.
+this change. [deploy.sh](deploy.sh) names `dialogue_v6` but still uses a destructive
+development reset; never use that reset for retained data.
 
 #### Raw event fields
 
@@ -443,18 +445,21 @@ null. `phase_index` is **one-based** in the configured phase order.
 
 | Event | When recorded / identity | `event_data` fields and types |
 | --- | --- | --- |
-| `phase_started` | Once when the server creates an announcement gate, before either acknowledgement; room-level (`participant_id` null), `dialogue_number` is the phase's first dialogue. | `phase_id`: string; `phase_index`: integer; `feedback_enabled`: boolean effective general-AND-phase switch. |
+| `phase_started` | Once on the first accepted role-readiness click for the initial phase; later phases when the server creates their announcement gate. Room-level (`participant_id` null), `dialogue_number` is the phase's first dialogue. | `phase_id`: string; `phase_index`: integer; `feedback_enabled`: boolean effective general-AND-phase switch. |
 | `phase_completed` | Once when the server observes advancement past the phase's last dialogue, before its optional check; room-level (`participant_id` null), `dialogue_number` is that last dialogue. | `phase_id`: string; `phase_index`: integer; `feedback_enabled`: boolean effective switch. |
-| `phase_ready` | Accepted announcement POST, once per participant per phase; stable `participant_id`, `dialogue_number` is the phase's first dialogue. | `phase_id`: string; `phase_index`: integer; `role`: `interviewer` or `interviewee`. |
+| `phase_ready` | Accepted role-readiness POST for the initial phase, otherwise announcement POST; once per participant per phase. Stable `participant_id`, `dialogue_number` is the phase's first dialogue. | `phase_id`: string; `phase_index`: integer; `role`: `interviewer` or `interviewee`. |
 | `attention_check_submitted` | Accepted check POST, once per participant per enabled phase; stable `participant_id`, `dialogue_number` is the phase's last dialogue. | `phase_id`: string; `phase_index`: integer; `role`: string as above; `selected_city_id`: chosen string ID; `correct_city_id`: actual final claim's string city ID; `correct`: boolean comparing those IDs. |
 
 `phase_ready` and `attention_check_submitted` also record `started_at` (server UTC
-at the first successful GET of that participant's gate), `ended_at` and `occurred_at`
+at the first successful GET of that participant's gate, or role instructions for
+initial readiness), `ended_at` and `occurred_at`
 (server UTC at accepted POST), and numeric `duration_seconds` (nonnegative elapsed
 seconds between those boundaries). Refresh does not reset the start; polling does
 not start it. Invalid requests record no accepted action; identical retries do not
 duplicate or overwrite accepted responses. Waiting **after** submitting is outside
-the action interval. Room-level phase boundaries have null interval fields.
+the action interval. If initial readiness is posted without a rendered role-instruction
+GET, its start and duration remain null rather than inventing a duration. Room-level
+phase boundaries have null interval fields.
 
 `dialogue_started.event_data` additionally records `phase_id` (string), `phase_index`
 (one-based integer), `feedback_enabled` (effective boolean), and

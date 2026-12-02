@@ -1809,6 +1809,28 @@ def role_instructions():
             # Record readiness only on the first accepted click; repeated POSTs remain idempotent.
             if room_participant_id not in room["ready"]:
                 ready_at = _utc_timestamp()
+                # The initial announcement shares the role-readiness click instead of another page.
+                phase = STUDY_CONFIGURATION["phases"][0]
+                if not room.get("initial_phase_started"):
+                    room["raw_events"].append(_new_raw_event(
+                        "phase_started",
+                        {"phase_id": phase["id"], "phase_index": 1,
+                         "feedback_enabled": _effective_feedback(room, phase)},
+                        room_id=room["archive_id"], room_code=session["room_code"],
+                        dialogue_number=1, occurred_at=ready_at,
+                    ))
+                    room["initial_phase_started"] = True
+                started_at = room.get("initial_phase_visit_started_at", {}).get(room_participant_id)
+                room["raw_events"].append(_new_raw_event(
+                    "phase_ready",
+                    {"phase_id": phase["id"], "phase_index": 1,
+                     "role": room["participants"][room_participant_id]},
+                    participant_id=room["participant_ids"][room_participant_id],
+                    room_id=room["archive_id"], room_code=session["room_code"],
+                    dialogue_number=1, occurred_at=ready_at,
+                    started_at=started_at, ended_at=ready_at,
+                    duration_seconds=max(0.0, (datetime.fromisoformat(ready_at) - datetime.fromisoformat(started_at)).total_seconds()) if started_at else None,
+                ))
                 room["ready"].add(room_participant_id)
                 room["raw_events"].append(_new_raw_event(
                     "participant_ready",
@@ -1818,6 +1840,8 @@ def role_instructions():
                     room_code=session["room_code"],
                     occurred_at=ready_at,
                 ))
+                if _chat_ready(room):
+                    room.setdefault("phases_announced", set()).add(1)
             _sync_message_timeout(room, session["room_code"])
             return redirect(url_for("role_instructions"))
         if _chat_ready(room):
@@ -1842,10 +1866,15 @@ def role_instructions():
             "role_instructions.html",
             role=room["participants"][room_participant_id],
             role_instruction_html=role_instruction_html,
+            initial_phase_text=STUDY_CONFIGURATION["phases"][0]["announcement"][condition],
             ready=room_participant_id in room["ready"],
             code=session["room_code"],
         ))
         response.headers["Cache-Control"] = "no-store"
+        if room_participant_id not in room["ready"]:
+            visits = room.setdefault("initial_phase_visit_started_at", {})
+            if room_participant_id not in visits:
+                visits[room_participant_id] = _utc_timestamp()
         return response
 
 

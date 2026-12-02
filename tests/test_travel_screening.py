@@ -7,7 +7,7 @@ from unittest.mock import patch
 from werkzeug.datastructures import MultiDict
 
 import server
-from screening_fixtures import acknowledge_phase
+from screening_fixtures import assert_initial_phase_acknowledged
 
 
 EXPECTED_CITIES = (
@@ -406,7 +406,7 @@ class TravelScreeningTests(unittest.TestCase):
             self.assertEqual(set(status), {"code", "status", "role", "chat_ready"})
             roles[status["role"]] = (client, pid)
             client.post("/role-instructions")
-        acknowledge_phase(self, (first, second))
+        assert_initial_phase_acknowledged(self, (first, second))
         for client, _ in ((first, "first"), (second, "second")):
             self.assertEqual(client.get("/dialogue").status_code, 200)
         interviewer, interviewer_id = roles["interviewer"]

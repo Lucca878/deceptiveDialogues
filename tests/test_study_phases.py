@@ -12,6 +12,7 @@ from werkzeug.datastructures import MultiDict
 
 import server
 from app.database import db
+from screening_fixtures import assert_initial_phase_acknowledged
 import test_role_readiness as readiness
 
 
@@ -43,7 +44,7 @@ class StudyPhaseTests(unittest.TestCase):
     def utc(self):
         return (self.base + timedelta(seconds=self.now - 1000)).isoformat(timespec="milliseconds")
 
-    def start_pair(self, condition="feedback"):
+    def prepare_pair(self, condition="feedback"):
         self.pair()
         self.room = server.rooms["ROOM01"]
         clients = {"first": self.first, "second": self.second}
@@ -51,14 +52,21 @@ class StudyPhaseTests(unittest.TestCase):
             role: (clients[pid], pid) for pid, role in self.room["participants"].items()
         }
         self.room["conditions"] = {self.roles["interviewer"][1]: condition}
+
+    def start_pair(self, condition="feedback"):
+        self.prepare_pair(condition)
+        clients = {"first": self.first, "second": self.second}
         for client in clients.values():
             instructions = client.get("/role-instructions")
             self.assertEqual(instructions.status_code, 200)
             self.assertIn(f'{self.configuration["questions_per_dialogue"]} questions'.encode(), instructions.data)
             self.assertNotIn(b"{{ questions_per_dialogue }}", instructions.data)
+            self.assertIn(self.configuration["phases"][0]["announcement"][condition].encode(), instructions.data)
             self.assertEqual(client.post("/role-instructions").status_code, 302)
-        self.assertEqual(self.first.get("/dialogue").location, "/study-phase")
-        return self.room["phase_gate"]
+        assert_initial_phase_acknowledged(self, tuple(clients.values()))
+        self.assertEqual(len(self.events("phase_started")), 1)
+        self.assertEqual(len(self.events("phase_ready")), 2)
+        self.assertEqual(len(self.events("participant_ready")), 2)
 
     def events(self, kind):
         return [event for event in self.room["raw_events"] if event["event_type"] == kind]
@@ -75,6 +83,7 @@ class StudyPhaseTests(unittest.TestCase):
     def acknowledge(self):
         gate = self.room["phase_gate"]
         self.assertEqual(gate["stage"], "announcement")
+        self.assertGreater(gate["phase_index"], 1)
         self.assertEqual(self.submit(self.first, gate).location, "/study-phase")
         waiting = self.first.get("/study-phase")
         self.assertIn(b"Waiting for your partner", waiting.data)
@@ -170,8 +179,11 @@ class StudyPhaseTests(unittest.TestCase):
         self.configuration["questions_per_dialogue"] = 2
         self.start_pair()
         for number in range(1, 11):
-            if self.room.get("phase_gate"):
+            if number in (3, 9):
+                self.assertEqual(self.room["phase_gate"]["phase_index"], 2 if number == 3 else 3)
                 self.acknowledge()
+            else:
+                self.assertIsNone(self.room.get("phase_gate"))
             self.finish_dialogue(expected_feedback=3 <= number <= 8)
             if number in (2, 8, 10):
                 self.assertEqual(self.room["phase_gate"]["stage"], "attention_check")
@@ -224,8 +236,11 @@ class StudyPhaseTests(unittest.TestCase):
         ]
         self.start_pair("control")
         for number in range(1, 11):
-            if self.room.get("phase_gate"):
+            if number in (2, 5):
+                self.assertEqual(self.room["phase_gate"]["phase_index"], 2 if number == 2 else 3)
                 self.acknowledge()
+            else:
+                self.assertIsNone(self.room.get("phase_gate"))
             self.finish_dialogue()
             if number == 4:
                 self.answer_check()
@@ -235,14 +250,17 @@ class StudyPhaseTests(unittest.TestCase):
         self.assertTrue(self.room["phases_resolved"])
         self.assertEqual(self.first.get("/dialogue").location, "/feedback")
 
-    def test_initial_gate_requires_both_roles_and_blocks_chat_actions_and_timers(self):
-        gate = self.start_pair()
+    def test_later_gate_requires_both_roles_and_blocks_chat_actions_and_timers(self):
+        gate = self.prepare_announcement()
         self.assertEqual(gate["stage"], "announcement")
+        self.assertEqual(gate["phase_index"], 2)
+        messages_before = deepcopy(self.room["messages"])
+        events_before = deepcopy(self.room["raw_events"])
         for role, (client, pid) in self.roles.items():
             for suffix, data in (
                 ("messages", {"text": "Bypass?"}), ("typing", {}),
                 ("question-type", {"question_type": "open-ended"}),
-                ("question-heat", {"heat_rating": 3, "dialogue_number": 1, "turn_number": 1}),
+                ("question-heat", {"heat_rating": 3, "dialogue_number": gate["dialogue_number"], "turn_number": 1}),
                 ("judgement", {"judgement": "true", "confidence": 80}), ("continue", {}),
                 ("report-inappropriate", {"dialogue_number": 1}),
                 ("presence", {"turn_id": "stale-turn", "present": True}),
@@ -252,7 +270,8 @@ class StudyPhaseTests(unittest.TestCase):
                                      403 if suffix == "question-heat" else 409)
             poll = client.get("/api/rooms/ROOM01/messages", query_string={"room_participant_id": pid})
             self.assertEqual(poll.get_json(), {"next_url": "/study-phase"})
-        self.assertEqual(self.room["messages"], [])
+        self.assertEqual(self.room["messages"], messages_before)
+        self.assertEqual(self.room["raw_events"], events_before)
         self.assertEqual(self.submit(self.first, gate).location, "/study-phase")
         self.now += 10000
         server._sweep_message_timeouts()
@@ -268,8 +287,9 @@ class StudyPhaseTests(unittest.TestCase):
         self.assertEqual(self.first.get("/dialogue").status_code, 200)
         self.assertEqual(self.room["message_timeout"]["deadline"], self.now + 30)
 
-    def test_gate_timing_starts_on_first_get_and_ignores_client_identity_and_clock(self):
-        gate = self.start_pair()
+    def test_later_gate_timing_starts_on_first_get_and_ignores_client_identity_and_clock(self):
+        gate = self.prepare_announcement()
+        started_at = self.utc()
         client, pid = self.roles["interviewee"]
         self.assertEqual(client.get("/api/study-phase").status_code, 200)
         self.assertNotIn(pid, gate["started_at"])
@@ -281,26 +301,108 @@ class StudyPhaseTests(unittest.TestCase):
         response = self.submit(client, gate, visit=False, role="interviewer", participant_id="forged",
                                occurred_at="1900-01-01", started_at="forged", duration_seconds="999")
         self.assertEqual(response.status_code, 302)
+        events = [event for event in self.events("phase_ready") if event["event_data"]["phase_index"] == 2]
+        self.assertEqual(len(events), 1)
+        event = events[0]
+        self.assertEqual(event["participant_id"], self.room["participant_ids"][pid])
+        self.assertEqual(event["event_data"], {"phase_id": "training", "phase_index": 2, "role": "interviewee"})
+        self.assertEqual(event["room_id"], self.room["archive_id"])
+        self.assertEqual(event["room_code"], "ROOM01")
+        self.assertEqual(event["started_at"], started_at)
+        self.assertEqual(event["occurred_at"], self.utc())
+        self.assertEqual(event["ended_at"], self.utc())
+        self.assertEqual(event["duration_seconds"], 35.0)
+        self.assertEqual(self.submit(client, gate, visit=False).status_code, 302)
+        self.assertEqual(len(self.events("phase_ready")), 3)
+
+    def test_initial_readiness_timing_uses_first_instruction_get_and_allows_no_get(self):
+        self.prepare_pair()
+        client, pid = self.roles["interviewee"]
+        partner, partner_pid = self.roles["interviewer"]
+        self.assertEqual(client.get("/role-instructions").status_code, 200)
+        started_at = self.utc()
+        self.assertEqual(self.events("phase_started"), [])
+        self.now += 20
+        self.assertEqual(client.get("/role-instructions").status_code, 200)
+        self.now += 15
+        self.assertEqual(client.post("/role-instructions", data={
+            "role": "interviewer", "participant_id": "forged", "phase_id": "training",
+            "occurred_at": "1900-01-01", "started_at": "forged", "duration_seconds": "999",
+        }).location, "/role-instructions")
         event = self.events("phase_ready")[0]
         self.assertEqual(event["participant_id"], self.room["participant_ids"][pid])
         self.assertEqual(event["event_data"], {"phase_id": "baseline", "phase_index": 1, "role": "interviewee"})
         self.assertEqual(event["room_id"], self.room["archive_id"])
         self.assertEqual(event["room_code"], "ROOM01")
-        self.assertEqual(event["started_at"], "2026-12-02T12:00:00.000+00:00")
+        self.assertEqual(event["dialogue_number"], 1)
+        self.assertEqual(event["started_at"], started_at)
         self.assertEqual(event["occurred_at"], self.utc())
         self.assertEqual(event["ended_at"], self.utc())
         self.assertEqual(event["duration_seconds"], 35.0)
-        self.assertEqual(self.submit(client, gate, visit=False).status_code, 302)
-        self.assertEqual(len(self.events("phase_ready")), 1)
+        phase_start = self.events("phase_started")[0]
+        self.assertEqual(phase_start["occurred_at"], self.utc())
+        self.assertEqual(phase_start["event_data"], {
+            "phase_id": "baseline", "phase_index": 1, "feedback_enabled": False,
+        })
+        self.assertEqual(phase_start["dialogue_number"], 1)
+        accepted = deepcopy(self.room["raw_events"])
+        self.now += 10
+        self.assertEqual(client.get("/role-instructions").status_code, 200)
+        self.assertEqual(client.post("/role-instructions").status_code, 302)
+        self.assertEqual(self.room["raw_events"], accepted)
+        self.assertEqual(partner.post("/role-instructions").status_code, 302)
+        partner_event = self.events("phase_ready")[1]
+        self.assertEqual(partner_event["participant_id"], self.room["participant_ids"][partner_pid])
+        self.assertEqual(partner_event["event_data"]["role"], "interviewer")
+        self.assertIsNone(partner_event["started_at"])
+        self.assertIsNone(partner_event["duration_seconds"])
+        self.assertEqual(partner_event["occurred_at"], self.utc())
+        self.assertEqual(partner_event["ended_at"], self.utc())
+        self.assertEqual(self.events("phase_started"), [phase_start])
+        assert_initial_phase_acknowledged(self, (client, partner))
+
+    def test_initial_readiness_and_writing_remain_paused_until_opening_claim(self):
+        self.prepare_pair()
+        self.assertEqual(self.first.get("/role-instructions").status_code, 200)
+        self.assertEqual(self.first.post("/role-instructions").status_code, 302)
+        self.now += 10000
+        server._sweep_message_timeouts()
+        self.assertEqual(self.first.get("/dialogue").location, "/role-instructions")
+        self.assertIn(b"Waiting for your partner", self.first.get("/role-instructions").data)
+        self.assertIsNone(self.room.get("message_timeout"))
+        self.assertNotIn("termination", self.room)
+        self.assertEqual(self.second.post("/role-instructions").status_code, 302)
+        assert_initial_phase_acknowledged(self, (self.first, self.second))
+        self.now += 10000
+        server._sweep_message_timeouts()
+        self.assertIsNone(self.room.get("message_timeout"))
+        self.assertNotIn("termination", self.room)
+        self.assertIsNone(self.room["current_claim"])
+        self.assertEqual(self.room["messages"], [])
+        for role in self.roles:
+            for suffix, data in (("messages", {"text": "Too early"}), ("typing", {})):
+                self.assertEqual(self.action(role, suffix, **data).status_code, 403)
+        self.assertEqual(self.first.get("/dialogue").status_code, 200)
+        self.assertEqual(self.room["message_timeout"]["deadline"], self.now + 30)
+        self.assertEqual(len(self.events("dialogue_started")), 1)
+        self.assertEqual(self.second.get("/dialogue").status_code, 200)
+        self.assertEqual(len(self.events("dialogue_started")), 1)
+        self.assertEqual(len(self.events("phase_started")), 1)
 
     def prepare_check(self):
         self.configuration["questions_per_dialogue"] = 1
         self.configuration["phases"][0]["dialogue_count"] = 1
         self.configuration["phases"][1]["dialogue_count"] = 7
         self.start_pair()
-        self.acknowledge()
         self.finish_dialogue()
         return self.room["phase_gate"]
+
+    def prepare_announcement(self):
+        self.prepare_check()
+        self.answer_check()
+        gate = self.room["phase_gate"]
+        self.assertEqual((gate["phase_index"], gate["stage"]), (2, "announcement"))
+        return gate
 
     def test_check_rejects_malformed_or_stale_forms_without_recording_an_answer(self):
         gate = self.prepare_check()
@@ -346,11 +448,17 @@ class StudyPhaseTests(unittest.TestCase):
         self.assertEqual(next_gate["submissions"], {})
         self.assertEqual(self.submit(self.first, gate, gate["correct_city_id"], visit=False).status_code, 302)
         self.assertEqual(next_gate["submissions"], {})
-        old_announcement = self.room["phase_gate_history"][("baseline", "announcement")]
         accepted = deepcopy(self.events("phase_ready"))
-        self.assertEqual(self.submit(self.first, old_announcement, visit=False).status_code, 302)
+        # Phase one has no standalone gate: a stale/forged form cannot ready phase two.
+        self.assertEqual(self.first.post("/study-phase", data={
+            "phase_id": "baseline", "stage": "announcement",
+        }).status_code, 409)
         self.assertEqual(self.events("phase_ready"), accepted)
         self.assertEqual(next_gate["submissions"], {})
+        self.acknowledge()
+        accepted = deepcopy(self.events("phase_ready"))
+        self.assertEqual(self.submit(self.first, next_gate, visit=False).status_code, 302)
+        self.assertEqual(self.events("phase_ready"), accepted)
 
     def test_concurrent_check_retries_create_one_timed_event_and_cannot_change_answer(self):
         gate = self.prepare_check()
@@ -384,7 +492,6 @@ class StudyPhaseTests(unittest.TestCase):
         # Deliberately enable the phase for control; the general switch still forbids feedback.
         self.configuration["phases"][0]["feedback"]["control"] = True
         self.start_pair("control")
-        self.acknowledge()
         self.finish_dialogue(expected_feedback=False)
         self.assertIs(self.events("dialogue_started")[0]["event_data"]["feedback_enabled"], False)
         for role, (client, pid) in self.roles.items():

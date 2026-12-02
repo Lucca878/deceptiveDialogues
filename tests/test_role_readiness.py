@@ -10,7 +10,7 @@ from sqlalchemy import MetaData, Table, select, text
 import server
 from app.database import db
 from app.run_tables import initialize_study_run
-from screening_fixtures import acknowledge_phase
+from screening_fixtures import assert_initial_phase_acknowledged, ready_pair
 
 
 class RoleReadinessTests(unittest.TestCase):
@@ -87,8 +87,7 @@ class RoleReadinessTests(unittest.TestCase):
         """Prepare a paired room whose server-side claim order is complete."""
         self.pair()
         room = server.rooms["ROOM01"]
-        room["ready"].update(room["participants"])
-        acknowledge_phase(self, (self.first, self.second))
+        ready_pair(self, (self.first, self.second))
         room["current_claim_index"] = 10
         room["current_claim"] = None
         room["next_speaker"] = None
@@ -98,8 +97,7 @@ class RoleReadinessTests(unittest.TestCase):
         """Prepare a ready pair with a claim awaiting the interviewer's judgement."""
         self.pair()
         room = server.rooms["ROOM01"]
-        room["ready"].update(room["participants"])
-        acknowledge_phase(self, (self.first, self.second))
+        ready_pair(self, (self.first, self.second))
         interviewer_id = next(
             pid for pid, role in room["participants"].items() if role == "interviewer"
         )
@@ -220,9 +218,8 @@ class RoleReadinessTests(unittest.TestCase):
         """Prepare a ready pair with the interviewer allowed to send the first question."""
         self.pair()
         room = server.rooms["ROOM01"]
-        room["ready"].update(room["participants"])
         clients = {"first": self.first, "second": self.second}
-        acknowledge_phase(self, tuple(clients.values()))
+        ready_pair(self, tuple(clients.values()))
         for client in clients.values():
             self.assertEqual(client.get("/dialogue").status_code, 200)
         interviewer_id = next(
@@ -664,9 +661,8 @@ class RoleReadinessTests(unittest.TestCase):
     def test_final_continue_routes_both_participants_to_feedback(self):
         self.pair()
         room = server.rooms["ROOM01"]
-        room["ready"].update(room["participants"])
         clients = {"first": self.first, "second": self.second}
-        acknowledge_phase(self, tuple(clients.values()))
+        ready_pair(self, tuple(clients.values()))
         interviewer_id = next(pid for pid, role in room["participants"].items() if role == "interviewer")
         interviewee_id = next(pid for pid, role in room["participants"].items() if role == "interviewee")
         for client in clients.values():
@@ -1318,8 +1314,7 @@ class RoleReadinessTests(unittest.TestCase):
     def test_message_poll_only_returns_messages_from_active_dialogue(self):
         self.pair()
         room = server.rooms["ROOM01"]
-        room["ready"].update(room["participants"])
-        acknowledge_phase(self, (self.first, self.second))
+        ready_pair(self, (self.first, self.second))
         for client in (self.first, self.second):
             self.assertEqual(client.get("/dialogue").status_code, 200)
         interviewer_id = next(pid for pid, role in room["participants"].items() if role == "interviewer")
@@ -1356,6 +1351,7 @@ class RoleReadinessTests(unittest.TestCase):
         for condition_name, condition in conditions.items():
             for role, instruction in condition["role_instructions"].items():
                 instruction["text"] = f"<p>{condition_name}-{role}-only</p>"
+            test_configuration["phases"][0]["announcement"][condition_name] = f"Initial announcement for {condition_name}."
         server.STUDY_CONFIGURATION = test_configuration
         try:
             self.pair()
@@ -1371,6 +1367,8 @@ class RoleReadinessTests(unittest.TestCase):
                 # Only the selected trusted fragment is passed to rendering; the condition label stays server-side.
                 self.assertNotIn("condition", context)
                 self.assertNotIn("conditions", context)
+                self.assertEqual(context["initial_phase_text"],
+                                 test_configuration["phases"][0]["announcement"][condition_name])
                 return context["role_instruction_html"]
 
             for condition_name, condition in conditions.items():
@@ -1383,6 +1381,17 @@ class RoleReadinessTests(unittest.TestCase):
                         self.assertEqual(response.status_code, 200)
                         self.assertEqual(response.get_data(as_text=True), expected_text)
                         self.assertEqual(response.headers["Cache-Control"], "no-store")
+                        rendered = clients[participant_id].get("/role-instructions")
+                        self.assertEqual(rendered.status_code, 200)
+                        self.assertIn(expected_text.encode(), rendered.data)
+                        self.assertIn(test_configuration["phases"][0]["announcement"][condition_name].encode(),
+                                      rendered.data)
+                        for other_condition in conditions:
+                            if other_condition != condition_name:
+                                self.assertNotIn(test_configuration["phases"][0]["announcement"][other_condition].encode(),
+                                                 rendered.data)
+                        self.assertEqual(rendered.data.count(b'type="submit"'), 1)
+                        self.assertNotIn(b'action="/study-phase"', rendered.data)
         finally:
             server.STUDY_CONFIGURATION = original_configuration
 
@@ -1444,7 +1453,7 @@ class RoleReadinessTests(unittest.TestCase):
             [event["event_data"]["role"] for event in ready_events],
             ["interviewer", "interviewee"],
         )
-        acknowledge_phase(self, (self.first, self.second))
+        assert_initial_phase_acknowledged(self, (self.first, self.second))
         for client, pid in ((self.first, "first"), (self.second, "second")):
             early_typing = client.post(
                 "/api/rooms/ROOM01/typing",
@@ -1782,12 +1791,42 @@ class RoleReadinessTests(unittest.TestCase):
 
     def test_concurrent_ready_is_idempotent(self):
         self.pair()
-        with ThreadPoolExecutor(max_workers=2) as executor:
-            responses = list(executor.map(lambda client: client.post("/role-instructions"), (self.first, self.second)))
-        self.assertTrue(all(response.status_code == 302 for response in responses))
-        self.first.post("/role-instructions")
-        self.second.post("/role-instructions")
-        self.assertEqual(server.rooms["ROOM01"]["ready"], {"first", "second"})
+        sessions = []
+        for client in (self.first, self.second):
+            with client.session_transaction() as browser_session:
+                sessions.append(dict(browser_session))
+        barrier = Barrier(4)
+
+        def send(saved_session):
+            client = server.app.test_client()
+            with client.session_transaction() as browser_session:
+                browser_session.update(saved_session)
+            barrier.wait(timeout=10)
+            return client.post("/role-instructions").status_code
+
+        # Two tabs per participant race both the initial phase start and each ready event.
+        with patch("server._utc_timestamp", return_value="2026-01-01T10:00:00.000+00:00"), ThreadPoolExecutor(max_workers=4) as executor:
+            self.assertEqual(list(executor.map(send, sessions * 2)), [302] * 4)
+        room = server.rooms["ROOM01"]
+        accepted = deepcopy(room["raw_events"])
+        for client in (self.first, self.second):
+            self.assertEqual(client.post("/role-instructions").status_code, 302)
+        self.assertEqual(room["raw_events"], accepted)
+        self.assertEqual(room["ready"], {"first", "second"})
+        starts = [event for event in accepted if event["event_type"] == "phase_started"]
+        self.assertEqual(len(starts), 1)
+        self.assertEqual(starts[0]["event_data"]["phase_index"], 1)
+        for kind in ("phase_ready", "participant_ready"):
+            events = [event for event in accepted if event["event_type"] == kind]
+            self.assertEqual(len(events), 2)
+            self.assertCountEqual([event["participant_id"] for event in events], list(room["participant_ids"].values()))
+            self.assertCountEqual([event["event_data"]["role"] for event in events], ["interviewer", "interviewee"])
+        for event in accepted:
+            if event["event_type"] == "phase_ready":
+                self.assertIsNone(event["started_at"])
+                self.assertIsNone(event["duration_seconds"])
+                self.assertEqual(event["ended_at"], event["occurred_at"])
+        assert_initial_phase_acknowledged(self, (self.first, self.second))
         self.assertTrue(self.status(self.first)["chat_ready"])
 
 
