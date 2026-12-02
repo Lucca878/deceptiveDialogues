@@ -152,6 +152,12 @@ if (
     return true;
   }
 
+  // Console test automation takes over polling only; server protocol checks still apply.
+  window.addEventListener("study-test-takeover", (event) => {
+    stopActivity();
+    event.preventDefault();
+  });
+
   async function readApiResponse<T extends object>(response: Response): Promise<(T & TerminalResponse) | null> {
     const data = await response.json() as T & TerminalResponse;
     return handleTerminal(data) ? null : data;

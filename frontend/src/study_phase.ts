@@ -41,6 +41,13 @@ function showError(message: string): void {
 }
 
 window.addEventListener("pagehide", stopPolling);
+// Avoid automatic navigation destroying a console helper during a phase boundary.
+window.addEventListener("study-test-takeover", (event) => {
+  stopPolling();
+  form?.querySelectorAll<HTMLButtonElement | HTMLSelectElement>("button, select")
+    .forEach((control) => { control.disabled = true; });
+  event.preventDefault();
+});
 form?.addEventListener("submit", () => {
   // Preserve native required-field validation and same-route POST submission.
   stopPolling();
