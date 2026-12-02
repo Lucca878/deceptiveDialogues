@@ -617,8 +617,10 @@ def _actionable_message_owner(room):
     if role == "interviewer" and (
         claim.get("interviewer_question_count", 0) >= 10
         or claim.get("pending_question_type_message_id") is not None
-        or claim.get("pending_question_heat_event_id") is not None
     ):
+        return None
+    # The interviewee rates the previous question while the interviewer writes the next.
+    if role == "interviewee" and claim.get("pending_question_heat_event_id") is not None:
         return None
     return next((pid for pid, assigned in room["participants"].items() if assigned == role), None)
 
@@ -1782,10 +1784,10 @@ def send_room_message(code): # Handles sending a message to a specific room by a
         ):
             return jsonify(error="Categorize the previous question before sending another one."), 403
         if (
-            role == "interviewer"
+            role == "interviewee"
             and room["current_claim"].get("pending_question_heat_event_id") is not None
         ):
-            return jsonify(error="Wait for the current turn to finish before sending another question."), 403
+            return jsonify(error="Rate the previous question before sending another answer."), 403
         # Reject this request unless role matches the room's next allowed speaker.
         if role != room["next_speaker"]:
             return jsonify(error="It is not your turn to speak."), 403
@@ -2339,10 +2341,10 @@ def set_typing(code):
         ):
             return jsonify(error="Categorize the previous question before typing another one."), 403
         if (
-            room["participants"][room_participant_id] == "interviewer"
+            room["participants"][room_participant_id] == "interviewee"
             and room["current_claim"].get("pending_question_heat_event_id") is not None
         ):
-            return jsonify(error="Wait for the current turn to finish before typing another question."), 403
+            return jsonify(error="Rate the previous question before typing another answer."), 403
 
         room["typing"][room_participant_id] = monotonic() # Update this room participant's typing time.
     return jsonify(status="ok") # Return a success status after setting the typing indicator
@@ -2424,9 +2426,9 @@ def get_room_messages(code):
         report_available = current_claim is not None and room.get("transition_end") is None
         # This response is bound to the requester; it exposes no city answer or claim truth.
         can_send = room["next_speaker"] == room["participants"][room_participant_id]
-        if room["participants"][room_participant_id] == "interviewer" and (
-            question_type_pending or question_heat_pending
-        ):
+        if room["participants"][room_participant_id] == "interviewer" and question_type_pending:
+            can_send = False
+        if room["participants"][room_participant_id] == "interviewee" and question_heat_pending:
             can_send = False
         # Only the interviewer needs to know why the turn is paused; the category itself stays private.
         interviewer_question_type_pending = (

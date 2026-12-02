@@ -882,7 +882,7 @@ class RoleReadinessTests(unittest.TestCase):
         self.assertIs(interviewer_poll["question_type_pending"], True)
         self.assertEqual(interviewer_poll["question_number"], 1)
 
-        # The interviewee can see the sent question but cannot reply before classification.
+        # The interviewee can reply while the interviewer classifies the sent question.
         interviewee_poll = interviewee.get(endpoint, query_string={"room_participant_id": interviewee_id}).get_json()
         self.assertIs(interviewee_poll["can_send"], True)
         self.assertNotIn("question_type_pending", interviewee_poll)
@@ -923,7 +923,7 @@ class RoleReadinessTests(unittest.TestCase):
         self.assertEqual(pending_message["role"], "interviewer")
         self.assertNotIn("pending_question_type_message_id", room["current_claim"])
         self.assertEqual(room["next_speaker"], "interviewer")
-        self.assertIs(interviewer.get(endpoint, query_string={"room_participant_id": interviewer_id}).get_json()["can_send"], False)
+        self.assertIs(interviewer.get(endpoint, query_string={"room_participant_id": interviewer_id}).get_json()["can_send"], True)
         rating = interviewee.post("/api/rooms/ROOM01/question-heat", json={
             "room_participant_id": interviewee_id,
             "heat_rating": 3,
@@ -943,7 +943,7 @@ class RoleReadinessTests(unittest.TestCase):
         self.assertNotIn("question_type_pending", interviewer_poll)
         self.assertIs(interviewer_poll["can_send"], True)
 
-    def test_interviewee_rates_answered_question_before_next_interviewer_question(self):
+    def test_interviewer_next_question_overlaps_rating_without_replacing_pending_target(self):
         room, interviewer, interviewer_id, interviewee, interviewee_id = self.prepare_message_turn()
         message_endpoint = "/api/rooms/ROOM01/messages"
         question_response = interviewer.post(message_endpoint, json={
@@ -983,12 +983,42 @@ class RoleReadinessTests(unittest.TestCase):
             "question_type": "open-ended",
         })
         self.assertEqual(category.status_code, 200)
-        blocked_question = interviewer.post(message_endpoint, json={
+        self.assertIs(interviewer.get(
+            message_endpoint, query_string={"room_participant_id": interviewer_id},
+        ).get_json()["can_send"], True)
+        self.assertEqual(interviewer.post("/api/rooms/ROOM01/typing", json={
             "room_participant_id": interviewer_id,
-            "text": "The next question must wait for the rating.",
+        }).status_code, 200)
+        next_question = interviewer.post(message_endpoint, json={
+            "room_participant_id": interviewer_id,
+            "text": "What else stands out?",
         })
-        self.assertEqual(blocked_question.status_code, 403)
-        self.assertIn("current turn", blocked_question.get_json()["error"].lower())
+        self.assertEqual(next_question.status_code, 201)
+        next_question_event_id = room["messages"][-1]["raw_event_id"]
+        self.assertEqual(room["current_claim"]["interviewer_question_count"], 2)
+        self.assertEqual(room["current_claim"]["pending_question_heat_event_id"], question_event["event_id"])
+        interviewee_poll = interviewee.get(
+            message_endpoint, query_string={"room_participant_id": interviewee_id},
+        ).get_json()
+        self.assertIs(interviewee_poll["can_send"], False)
+        self.assertIs(interviewee_poll["question_heat_pending"], True)
+        self.assertEqual(interviewee_poll["question_heat_turn_number"], 1)
+        self.assertEqual(interviewee_poll["question_number"], 2)
+        interviewer_poll = interviewer.get(
+            message_endpoint, query_string={"room_participant_id": interviewer_id},
+        ).get_json()
+        for private_key in ("question_heat_pending", "question_heat_turn_number"):
+            self.assertNotIn(private_key, interviewer_poll)
+
+        # Neither a direct answer nor a typing ping may bypass the interviewee's own rating.
+        before_rejected_actions = deepcopy(room)
+        for suffix, extra in (("messages", {"text": "An answer before rating."}), ("typing", {})):
+            with self.subTest(blocked_action=suffix):
+                rejected = interviewee.post(f"/api/rooms/ROOM01/{suffix}", json={
+                    "room_participant_id": interviewee_id, **extra,
+                })
+                self.assertEqual(rejected.status_code, 403)
+                self.assertEqual(room, before_rejected_actions)
 
         wrong_role = interviewer.post("/api/rooms/ROOM01/question-heat", json={
             "room_participant_id": interviewer_id,
@@ -1026,6 +1056,7 @@ class RoleReadinessTests(unittest.TestCase):
             "target_event_id": question_event["event_id"],
             "heat_rating": 4,
         })
+        self.assertNotIn("pending_question_heat_event_id", room["current_claim"])
         repeated_rating = interviewee.post("/api/rooms/ROOM01/question-heat", json={
             "room_participant_id": interviewee_id,
             "heat_rating": 4,
@@ -1041,20 +1072,19 @@ class RoleReadinessTests(unittest.TestCase):
         })
         self.assertEqual(conflicting_rating.status_code, 409)
         self.assertEqual(len([event for event in room["raw_events"] if event["event_type"] == "question_heat_rated"]), 1)
-        self.assertIs(interviewer.get(
-            message_endpoint, query_string={"room_participant_id": interviewer_id},
+        self.assertIs(interviewee.get(
+            message_endpoint, query_string={"room_participant_id": interviewee_id},
         ).get_json()["can_send"], True)
-
-        next_question = interviewer.post(message_endpoint, json={
-            "room_participant_id": interviewer_id,
-            "text": "What else stands out?",
-        })
-        self.assertEqual(next_question.status_code, 201)
+        self.assertEqual(interviewee.post("/api/rooms/ROOM01/typing", json={
+            "room_participant_id": interviewee_id,
+        }).status_code, 200)
         next_answer = interviewee.post(message_endpoint, json={
             "room_participant_id": interviewee_id,
             "text": "The architecture was memorable.",
         })
         self.assertEqual(next_answer.status_code, 201)
+        self.assertEqual(room["messages"][-1]["turn_number"], 2)
+        self.assertEqual(room["current_claim"]["pending_question_heat_event_id"], next_question_event_id)
         wrong_turn = interviewee.post("/api/rooms/ROOM01/question-heat", json={
             "room_participant_id": interviewee_id,
             "heat_rating": 4,
@@ -1069,6 +1099,7 @@ class RoleReadinessTests(unittest.TestCase):
             "turn_number": 1,
         })
         self.assertEqual(stale_retry.status_code, 200)
+        self.assertEqual(room["current_claim"]["pending_question_heat_event_id"], next_question_event_id)
         current_rating = interviewee.post("/api/rooms/ROOM01/question-heat", json={
             "room_participant_id": interviewee_id,
             "heat_rating": 2,
@@ -1251,7 +1282,7 @@ class RoleReadinessTests(unittest.TestCase):
         })
         self.assertEqual(category.status_code, 200)
         self.assertEqual(room["next_speaker"], "interviewer")
-        self.assertIs(interviewer.get(endpoint, query_string={"room_participant_id": interviewer_id}).get_json()["can_send"], False)
+        self.assertIs(interviewer.get(endpoint, query_string={"room_participant_id": interviewer_id}).get_json()["can_send"], True)
         rating = interviewee.post("/api/rooms/ROOM01/question-heat", json={
             "room_participant_id": interviewee_id,
             "heat_rating": 4,

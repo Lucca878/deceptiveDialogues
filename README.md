@@ -228,10 +228,10 @@ The run-specific tables, initializer, and raw-derived participant/room exports a
 - `event_data` is one structured JSON object per event, containing event-specific values. `message_sent` stores the message text and role; `question_type_assigned` refers to its question's `event_id`; `question_heat_rated` is recorded by the interviewee after answering, with `target_event_id` referencing the interviewer question and integer `heat_rating` from 1 (very cold) to 5 (very hot; felt like it might expose them); `judgement_submitted` stores judgement, confidence, and correctness.
 - The first study event is `human_verification_completed`. Human verification is required for every run. The Prolific ID is captured from the incoming link in server memory and included in that event; it is not copied into the signed cookie.
 - Events receive server UTC timestamps when actions occur. Normal studies stay in memory until feedback persistence; terminated pairs are committed at detection. The completion handoff records final timing afterward. A process restart before feedback or before termination detection still loses the active in-memory study; database records cannot restore active rooms.
-- `room_paired` records both stable participant IDs, their assigned roles, the assigned `condition`, `room_id`, and generated `room_code`. `dialogue_started` records `started_at`, `dialogue_number`, and the claim, city ID, truth status, and interviewee participant ID. `message_sent` records the stable actor ID, role, message text, dialogue number, and turn number. `question_type_assigned` records the category and its target message `event_id`; `question_heat_rated` records the interviewee's 1–5 rating against that question. The interviewer cannot send another question, and cannot submit the dialogue judgement, until the rating is recorded. `dialogue_completed` and `judgement_submitted` carry intervals needed for their duration columns; `page_visit` intervals produce participant page-duration totals.
+- `room_paired` records both stable participant IDs, their assigned roles, the assigned `condition`, `room_id`, and generated `room_code`. `dialogue_started` records `started_at`, `dialogue_number`, and the claim, city ID, truth status, and interviewee participant ID. `message_sent` records the stable actor ID, role, message text, dialogue number, and turn number. `question_type_assigned` records the category and its target message `event_id`; `question_heat_rated` records the interviewee's 1–5 rating against that question. Under `dialogue_v5`, the interviewer may type/send the next question while the interviewee rates the previous question, provided the interviewer's own category is complete. The interviewee must record that rating before typing/sending their next answer; its target remains the previous question even if the next question has arrived. Final judgement still requires the final rating. Message-writing deadlines follow these actionable turns: partner rating does not pause the interviewer, while the interviewee's own rating time is excluded. Event fields and export columns are unchanged. `dialogue_completed` and `judgement_submitted` carry intervals needed for their duration columns; `page_visit` intervals produce participant page-duration totals.
 - The metadata table stores the run ID, creation time, schema and protocol versions, application revision, and an immutable configuration snapshot. The snapshot includes the ordered city candidate IDs, display names, countries, and source path from `config/city_candidates.json`; the allocation method and condition names; and the source path and full text of every condition/role instruction variant. It also records dialogue/question counts, screening version and allowed question types, but never secrets or participant-level assignments.
 - The canonical `export-study` command derives participant and room CSV/JSON files from `raw_<run_id>`, not the legacy tables. The room-wide export remains one row per dialogue, with columns such as `interviewer_message_5`, `question_type_interviewer_message_5`, `question_heat_interviewer_message_5`, and `interviewee_message_5`; `dialogue_number` identifies which dialogue that row represents. Older runs without `question_heat_rated` events export an empty rating cell. Output headers use lowercase `snake_case`, including `prolific_id`, `interviewee_participant_id`, and `judgement`. The separate `export-study-tables` command writes the raw and metadata database tables directly as CSV and JSON.
-- Initialize a **new run ID** with `flask --app server init-study-run --run-id test --config config/study_test.json --protocol-version dialogue_v4`. It creates all three run tables and the immutable effective configuration snapshot. Repeating matching configuration is safe; changed configuration/protocol/schema versions and partial initialization are refused. Only after matching existing metadata and validating the raw schema may it add a missing unfinished sibling to a two-table run. An orphan unfinished table without both original tables is a partial run and is refused, not adopted. `RAW_TABLE_SCHEMA_VERSION` remains **1**: the sibling uses identical columns, types, nullability, event-ID primary key and table-specific `study_run_id` default, rather than altering the original table. `dialogue_v4` documents the timeout/termination event contract for new runs; protocol labels are not runtime feature flags. Earlier runs remain readable and are not relabeled. The explicit `--replace-existing` option **deletes and recreates all three tables and all their events**; development resets only, never retained research data. The development deployment still invokes this destructive reset and must not be used for retained collection data.
+- Initialize a **new run ID** with `flask --app server init-study-run --run-id test --config config/study_test.json --protocol-version dialogue_v5`. It creates all three run tables and the immutable effective configuration snapshot. Repeating matching configuration is safe; changed configuration/protocol/schema versions and partial initialization are refused without modifying existing data. No existing-run migration is supported. `RAW_TABLE_SCHEMA_VERSION` remains **1**: the unfinished table uses identical columns, types, nullability, event-ID primary key and table-specific `study_run_id` default, rather than altering the original table. `dialogue_v4` introduced timeouts/termination; `dialogue_v5` permits hot/cold ratings to overlap the next interviewer question. Protocol labels are not runtime feature flags. Earlier runs remain readable and are not relabeled. The explicit `--replace-existing` option **deletes and recreates all three tables and all their events**; development resets only, never retained research data. The development deployment still invokes this destructive reset and must not be used for retained collection data.
 - Exports are written directly under `/var/lib/study2/exports/`, with a run ID and timestamp in each filename. The live SQLite database is `/var/lib/study2/study2.sqlite`; table names are inside that database file.
 
 ### Dialogue inappropriate-content reports (`dialogue_v3`)
@@ -376,7 +376,7 @@ rows committed in its atomic batch, returning zero for a duplicate-only retry.
 
 #### New runs only
 
-Start a fresh run ID with `dialogue_v4` for this protocol. Existing runs are not
+Start a fresh run ID with `dialogue_v5` for this protocol. Existing runs are not
 migrated: `init-study-run` refuses partial table sets and changed immutable metadata,
 leaving existing data untouched. Older runs remain exportable through the normal
 export commands. New runs create all three tables together.
@@ -395,12 +395,13 @@ or clearly identified as metadata-only.
 
 #### Export participant and room files from the VPS
 
-This section has four separate data products. Keep them in their own Mac folders:
+This section has five separate data products. Keep them in their own Mac folders:
 
 | Product | What it contains | Mac folder |
 | --- | --- | --- |
 | Participant/room exports | Readable CSV/JSON derived from `raw_test`; the recommended analysis files | `~/study2-current-exports/` |
 | Raw/metadata tables | The event rows and run configuration snapshot, exported directly from SQLite | `~/study2-raw-tables/` |
+| Unfinished/metadata tables | Inactivity-ended pairs' event rows and the shared run configuration snapshot | `~/study2-unfinished-tables/` |
 | Legacy exports | Older preserved bundles from before the shared export directory | `~/study2-legacy-exports/` |
 | SQLite database | The database file itself, not a CSV/JSON export | `~/study2.sqlite` |
 
@@ -497,6 +498,36 @@ The CSV files contain one table row per record; the JSON files contain arrays of
 column-keyed records. For another run, change `--run-id test` and the four source names
 to that run's `raw_<run_id>` and `metadata_<run_id>` names.
 
+##### Export and download unfinished tables to your Mac
+
+Run all commands below in your **Mac terminal**. The first generates the unfinished
+event-table and metadata CSV/JSON files on the VPS; the remaining commands download
+them into a separate private folder and open it in Finder. These commands only read
+the database: they do not delete or change study records. Rerunning replaces the
+same export files, not database rows.
+
+```sh
+set -e
+umask 077
+ssh root@157.90.127.76 "cd /var/www/study2 && sudo -u www-data env STUDY_RUN_ID=test STUDY_DATABASE_URL=sqlite:////var/lib/study2/study2.sqlite .venv/bin/flask --app server export-study-tables --run-id test --unfinished --output /var/lib/study2/exports/unfinished-tables"
+mkdir -p -m 700 "$HOME/study2-unfinished-tables"
+chmod 700 "$HOME/study2-unfinished-tables"
+scp -r "root@157.90.127.76:/var/lib/study2/exports/unfinished-tables/." "$HOME/study2-unfinished-tables/"
+chmod 600 "$HOME/study2-unfinished-tables/unfinished_test.csv" "$HOME/study2-unfinished-tables/unfinished_test.json" "$HOME/study2-unfinished-tables/metadata_test.csv" "$HOME/study2-unfinished-tables/metadata_test.json"
+open "$HOME/study2-unfinished-tables"
+```
+
+Expected files: `unfinished_test.csv`, `unfinished_test.json`, `metadata_test.csv`,
+and `metadata_test.json`. The unfinished events include `study_terminated` records
+identifying `left` versus `partner_left` and the termination reason. Metadata is the
+shared run snapshot, not a separate unfinished configuration. Keep these private
+research files outside Git and public web folders.
+
+These commands assume run ID `test`. For another run, change both `STUDY_RUN_ID=test`
+and `--run-id test`, and use that run's filenames in the permission command. To obtain
+derived participant/room files instead of raw table rows, use `export-study` with
+`--unfinished` as described in the unfinished-export section above.
+
 ##### Download the SQLite database file (optional)
 
 This copies the database itself; it does not produce CSV/JSON files. If the application
@@ -514,7 +545,7 @@ Use this runbook for routine collection/export operations.
 1. Initialize run tables (once per run ID).
 
 ```sh
-ssh root@157.90.127.76 "cd /var/www/study2 && sudo -u www-data env TURNSTILE_ENABLED=true STUDY_RUN_ID=test STUDY_DATABASE_URL=sqlite:////var/lib/study2/study2.sqlite .venv/bin/flask --app server init-study-run --run-id test --config config/study_test.json --protocol-version dialogue_v4"
+ssh root@157.90.127.76 "cd /var/www/study2 && sudo -u www-data env TURNSTILE_ENABLED=true STUDY_RUN_ID=test STUDY_DATABASE_URL=sqlite:////var/lib/study2/study2.sqlite .venv/bin/flask --app server init-study-run --run-id test --config config/study_test.json --protocol-version dialogue_v5"
 ```
 
 2. Verify run tables exist.

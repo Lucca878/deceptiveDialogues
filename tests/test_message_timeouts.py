@@ -291,7 +291,7 @@ class MessageTimeoutTests(unittest.TestCase):
         self.assertEqual(self.room["message_timeout"]["phase"], "writing")
         self.assertEqual(self.rows(), [])
 
-    def test_category_and_rating_pause_only_non_actionable_turn_then_start_fresh_id(self):
+    def test_category_starts_interviewer_timer_while_rating_pauses_next_answer_timer(self):
         self.start_turn()
         first_id = self.turn_id
         self.assertEqual(self.send().status_code, 201)
@@ -306,15 +306,71 @@ class MessageTimeoutTests(unittest.TestCase):
         self.assertEqual(self.owner.post("/api/rooms/ROOM01/question-type", json={
             "room_participant_id": self.owner_id, "question_type": "open-ended",
         }).status_code, 200)
+        interviewer_timer = deepcopy(self.room["message_timeout"])
+        self.assertEqual(
+            (interviewer_timer["owner"], interviewer_timer["turn_number"], interviewer_timer["deadline"]),
+            (self.owner_id, 2, 2030.0),
+        )
+        self.assertNotIn(interviewer_timer["turn_id"], (first_id, answer_turn))
+        self.assertEqual(self.poll().get_json()["message_timeout"]["turn_id"], interviewer_timer["turn_id"])
+        self.assertIsNone(self.poll(self.partner, self.partner_id).get_json()["message_timeout"])
+        self.now = 2010.0
+        self.assertEqual(self.send(turn_id=interviewer_timer["turn_id"]).status_code, 201)
         self.assertIsNone(self.room["message_timeout"])
+        # Even after the next question is categorized, rating time is not answer-writing time.
+        self.now = 2500.0
+        self.assertEqual(self.owner.post("/api/rooms/ROOM01/question-type", json={
+            "room_participant_id": self.owner_id, "question_type": "follow-up",
+        }).status_code, 200)
+        self.assertIsNone(self.poll(self.partner, self.partner_id).get_json()["message_timeout"])
+        server._sweep_message_timeouts()
+        self.assertNotIn("termination", self.room)
+        self.assertEqual(self.events("message_timeout_prompted"), [])
         self.now = 3000.0
         self.assertEqual(self.partner.post("/api/rooms/ROOM01/question-heat", json={
             "room_participant_id": self.partner_id, "heat_rating": 3, "dialogue_number": 1, "turn_number": 1,
         }).status_code, 201)
         timer = self.room["message_timeout"]
-        self.assertEqual((timer["owner"], timer["turn_number"], timer["deadline"]), (self.owner_id, 2, 3030.0))
-        self.assertNotIn(timer["turn_id"], (first_id, answer_turn))
-        self.assertEqual(self.send(turn_id=first_id).status_code, 409)
+        self.assertEqual((timer["owner"], timer["turn_number"], timer["deadline"]), (self.partner_id, 2, 3030.0))
+        self.assertNotIn(timer["turn_id"], (first_id, answer_turn, interviewer_timer["turn_id"]))
+        self.assertEqual(self.poll(self.partner, self.partner_id).get_json()["message_timeout"], {
+            "turn_id": timer["turn_id"], "phase": "writing", "seconds_remaining": 30.0,
+        })
+        self.assertIsNone(self.poll().get_json()["message_timeout"])
+        self.assertEqual(self.send(self.partner, self.partner_id, turn_id=answer_turn).status_code, 409)
+        self.now = 3029.999
+        self.assertEqual(self.send(self.partner, self.partner_id, turn_id=timer["turn_id"]).status_code, 201)
+
+    def test_rating_before_next_question_preserves_interviewer_deadline_and_next_answer_gets_full_timer(self):
+        self.start_turn()
+        self.assertEqual(self.send().status_code, 201)
+        answer_timer = deepcopy(self.room["message_timeout"])
+        self.now = 1005.0
+        self.assertEqual(self.owner.post("/api/rooms/ROOM01/question-type", json={
+            "room_participant_id": self.owner_id, "question_type": "open-ended",
+        }).status_code, 200)
+        self.assertEqual(self.room["message_timeout"], answer_timer)
+        self.now = 1010.0
+        self.assertEqual(self.send(self.partner, self.partner_id).status_code, 201)
+        interviewer_timer = deepcopy(self.room["message_timeout"])
+        self.assertEqual(
+            (interviewer_timer["owner"], interviewer_timer["turn_number"], interviewer_timer["deadline"]),
+            (self.owner_id, 2, 1040.0),
+        )
+        self.now = 1020.0
+        self.assertEqual(self.partner.post("/api/rooms/ROOM01/question-heat", json={
+            "room_participant_id": self.partner_id, "heat_rating": 3, "dialogue_number": 1, "turn_number": 1,
+        }).status_code, 201)
+        self.assertEqual(self.room["message_timeout"], interviewer_timer)
+        self.assertEqual(self.poll().get_json()["message_timeout"]["seconds_remaining"], 20.0)
+        self.now = 1035.0
+        self.assertEqual(self.send(turn_id=interviewer_timer["turn_id"]).status_code, 201)
+        timer = self.room["message_timeout"]
+        self.assertEqual((timer["owner"], timer["turn_number"], timer["deadline"]), (self.partner_id, 2, 1065.0))
+        self.assertNotIn(timer["turn_id"], (self.turn_id, answer_timer["turn_id"], interviewer_timer["turn_id"]))
+        self.assertEqual(self.poll(self.partner, self.partner_id).get_json()["message_timeout"], {
+            "turn_id": timer["turn_id"], "phase": "writing", "seconds_remaining": 30.0,
+        })
 
     def test_waiting_readiness_and_judgement_do_not_create_writing_deadlines(self):
         self.pair()
