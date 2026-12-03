@@ -33,8 +33,10 @@ def load_candidate_cities(path: Path = CANDIDATE_CITIES_PATH) -> tuple[tuple[str
             or city_id in seen_ids
         ):
             raise ValueError(f"Candidate city {index + 1} must have a unique lowercase slug ID.")
-        if any(not isinstance(value, str) or not value.strip() for value in (name, country)):
-            raise ValueError(f"Candidate city {index + 1} must have a non-empty name and country.")
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError(f"Candidate city {index + 1} must have a non-empty name.")
+        if not isinstance(country, str):
+            raise ValueError(f"Candidate city {index + 1} must have a string country (which may be empty).")
         seen_ids.add(city_id)
         loaded.append((city_id, name.strip(), country.strip()))
 

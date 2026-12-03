@@ -10,16 +10,16 @@
   <main class="travel-page travel-page--form">
     <section class="travel-form-wrap" aria-labelledby="cities-title">
       <h1 id="cities-title">Your travels</h1>
-      <p class="travel-lead">For each of these 20 cities in England, tell us whether you have visited in the past 3 years, even briefly, and how well you know it. Please answer both questions for every city.</p>
+      <p class="travel-lead">Please answer the two questions below for each city. Every city is located in England.</p>
       {% if errors %}<p role="alert" class="field-error">Please complete or correct the highlighted questions below. Your valid selections have been kept.</p>{% endif %}
 
       <form method="post" action="{{ url_for('travel_cities') }}">
         {% for city_id, city, country in cities %}
         <section class="city-card" aria-labelledby="candidate-{{ city_id }}">
-          <h2 id="candidate-{{ city_id }}">{{ city }}, {{ country }}</h2>
+          <h2 id="candidate-{{ city_id }}">{{ city }}{% if country %}, {{ country }}{% endif %}</h2>
           <div class="travel-fields travel-fields--bottom">
             <fieldset class="travel-field familiarity-field" aria-describedby="visited-error-{{ city_id }}">
-              <legend>Have you visited this city in the past 3 years?</legend>
+              <legend>Have you visited this city in your life before?</legend>
               <div class="visit-options">
                 {% for value, label in [('yes', 'Yes'), ('no', 'No')] %}
                 <label class="familiarity-option" for="visited-{{ city_id }}-{{ value }}">

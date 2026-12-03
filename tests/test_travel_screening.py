@@ -1,12 +1,16 @@
 from copy import deepcopy
 from datetime import datetime, timezone
 from html.parser import HTMLParser
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
 from werkzeug.datastructures import MultiDict
 
 import server
+from city_candidates import load_candidate_cities
 from screening_fixtures import assert_initial_phase_acknowledged
 
 
@@ -131,6 +135,31 @@ class TravelScreeningTests(unittest.TestCase):
             for field, options in (("visited", ["yes", "no"]), ("familiarity", list("1234567"))):
                 self.assertEqual([entry["value"] for entry in form.inputs if entry["name"] == f"{field}_{city_id}"], options)
         self.assertIn(b"past 3 years", response.data)
+
+    def test_empty_country_renders_city_without_comma(self):
+        self.begin_screening()
+        with patch.object(server, "CANDIDATE_CITIES", (("liverpool", "Liverpool", ""),)):
+            response = self.client.get("/travel-cities")
+        self.assertEqual(response.status_code, 200)
+        self.assertIn(b'>Liverpool</h2>', response.data)
+        self.assertNotIn(b'>Liverpool,', response.data)
+
+    def test_city_loader_accepts_empty_country_and_trims_labels(self):
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "cities.json"
+            for country, expected in (("", ""), ("   ", ""), (" England ", "England")):
+                with self.subTest(country=country):
+                    path.write_text(json.dumps([{"id": "liverpool", "name": " Liverpool ", "country": country}]), encoding="utf-8")
+                    self.assertEqual(load_candidate_cities(path), (("liverpool", "Liverpool", expected),))
+
+    def test_city_loader_still_rejects_invalid_country_types_and_empty_names(self):
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "cities.json"
+            for overrides in ({"country": None}, {"country": 1}, {"name": " "}):
+                with self.subTest(overrides=overrides):
+                    path.write_text(json.dumps([{"id": "liverpool", "name": "Liverpool", "country": "", **overrides}]), encoding="utf-8")
+                    with self.assertRaises(ValueError):
+                        load_candidate_cities(path)
 
     def test_get_refresh_is_stable_and_stores_no_city_selection(self):
         self.begin_screening()

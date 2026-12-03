@@ -178,6 +178,9 @@ overwritten on every build. Flask renders files in `app/templates/`; those templ
 not exposed as raw files. Files in `app/static/` are served publicly, so do not put secrets
 or private data there. Edit `config/city_candidates.json` to exchange the questionnaire
 candidates; keep each ID unique and stable when changing only a display name.
+Each `country` must be a string but may be empty (`"country": ""`): the questionnaire
+then shows only the city name, without a trailing comma. Whitespace-only countries
+are trimmed to empty; non-empty countries continue to display as “City, Country”.
 
 ## Scripts
 
