@@ -80,6 +80,7 @@
   "target_n_rooms": null,
   "participant_materials": {
     "consent": "app/templates/participant_materials/consent.html",
+    "information_letter": "app/templates/participant_materials/information_letter.html",
     "general_instructions": "app/templates/participant_materials/general_instructions.html",
     "debriefing": "app/templates/participant_materials/debriefing.html",
     "unfinished_study_ended": "app/templates/unfinished_study_ended.html"

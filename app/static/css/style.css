@@ -162,6 +162,59 @@ h1 {
   font-size: clamp(2rem, 5vw, 3rem);
 }
 
+.information-letter {
+  margin: 0 0 1.5rem;
+  border: 1px solid var(--line);
+  border-radius: 0.5rem;
+}
+
+.information-letter > summary {
+  padding: 0.9rem clamp(0.75rem, 3vw, 1.25rem);
+  border-radius: 0.5rem;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.information-letter > summary:focus-visible,
+.information-letter a:focus-visible {
+  outline: 3px solid var(--ink);
+  outline-offset: 3px;
+}
+
+.information-letter__body {
+  padding: 0 clamp(0.75rem, 3vw, 1.25rem) 1.25rem;
+  overflow-wrap: anywhere;
+}
+
+.information-letter__body h2 {
+  margin: 0.75rem 0 1rem;
+  font-size: 1.35rem;
+}
+
+.information-letter__body h3 {
+  margin: 1.75rem 0 0.75rem;
+  font-size: 1.15rem;
+}
+
+.information-letter__body h4 {
+  margin: 1.25rem 0 0.4rem;
+  font-size: 1rem;
+}
+
+.information-letter__body p {
+  margin: 0 0 1rem;
+}
+
+.information-letter__body p:last-child {
+  margin-bottom: 0;
+}
+
+.information-letter a {
+  color: var(--ink);
+  text-decoration: underline;
+  text-underline-offset: 0.15em;
+}
+
 .consent-content h2 {
   margin: 1.75rem 0 0.4rem;
   font-size: 1.15rem;

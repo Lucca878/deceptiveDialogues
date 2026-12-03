@@ -147,7 +147,11 @@ class RunTableInitializationTests(unittest.TestCase):
         self.assertEqual(loaded["candidate_cities_source"], CANDIDATE_CITIES_SOURCE)
         self.assertEqual(loaded["candidate_cities"], expected_cities)
         materials = loaded["participant_materials"]
-        self.assertEqual(set(materials), {"consent", "general_instructions", "debriefing", "unfinished_study_ended", "study_phase"})
+        self.assertEqual(set(materials), {"consent", "information_letter", "general_instructions", "debriefing", "unfinished_study_ended", "study_phase"})
+        self.assertEqual(materials["information_letter"], {
+            "source": "app/templates/participant_materials/information_letter.html",
+            "text": Path("app/templates/participant_materials/information_letter.html").read_text(encoding="utf-8"),
+        })
         self.assertEqual(materials["study_phase"]["text"], Path(materials["study_phase"]["source"]).read_text().strip())
         self.assertEqual(materials["unfinished_study_ended"]["text"], Path(materials["unfinished_study_ended"]["source"]).read_text().strip())
         self.assertEqual(loaded["message_timeouts"], {"message_seconds": 30, "confirmation_seconds": 10, "extension_seconds": 20})
@@ -177,6 +181,7 @@ class RunTableInitializationTests(unittest.TestCase):
         self.assertEqual(saved_configuration["attention_check"], loaded["attention_check"])
         self.assertEqual(loaded["attention_check"]["prompt"], "Which city was the last conversation about?")
         self.assertEqual(saved_configuration["participant_materials"]["study_phase"], materials["study_phase"])
+        self.assertEqual(saved_configuration["participant_materials"]["information_letter"], materials["information_letter"])
         self.assertEqual([phase["dialogue_count"] for phase in loaded["phases"]], [2, 6, 2])
         self.assertEqual([phase["feedback"] for phase in loaded["phases"]], [
             {"feedback": False, "control": False},
@@ -222,6 +227,80 @@ class RunTableInitializationTests(unittest.TestCase):
             return json.dumps(value) if source == path else original_read(source, *args, **kwargs)
         with patch.object(Path, "read_text", autospec=True, side_effect=read):
             return load_study_configuration(path)
+
+    def test_information_letter_uses_alternate_source_and_preserves_full_snapshot(self):
+        value = json.loads(Path("config/study_test.json").read_text())
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "alternate-letter.html"
+            exact_text = "\n  <h2>Alternate information letter</h2>\n<p>Full text — café.</p>  \n\n"
+            source.write_text(exact_text, encoding="utf-8")
+            value["participant_materials"]["information_letter"] = str(source)
+            loaded = self.load_configuration(value)
+
+        expected = {"source": str(source), "text": exact_text}
+        self.assertEqual(loaded["participant_materials"]["information_letter"], expected)
+        # The snapshot remains complete even after its source no longer exists.
+        initialize_study_run(self.engine, "test", loaded, STUDY_PROTOCOL_VERSION)
+        _, _, metadata = _run_tables("test")
+        with self.engine.connect() as connection:
+            saved = connection.execute(select(metadata)).mappings().one()
+        self.assertEqual(saved["configuration"]["participant_materials"]["information_letter"], expected)
+
+    def test_information_letter_path_is_required_and_must_be_a_nonempty_string(self):
+        original = json.loads(Path("config/study_test.json").read_text())
+        missing = deepcopy(original)
+        del missing["participant_materials"]["information_letter"]
+        with self.assertRaisesRegex(click.ClickException, r"participant_materials\.information_letter must be a file path"):
+            self.load_configuration(missing)
+        for invalid in (None, True, 42, [], {}, "", " \n\t"):
+            with self.subTest(path=invalid):
+                value = deepcopy(original)
+                value["participant_materials"]["information_letter"] = invalid
+                with self.assertRaisesRegex(click.ClickException, r"participant_materials\.information_letter must be a file path"):
+                    self.load_configuration(value)
+
+    def test_information_letter_missing_unreadable_or_undecodable_source_is_rejected(self):
+        value = json.loads(Path("config/study_test.json").read_text())
+        letter_path = Path(value["participant_materials"]["information_letter"])
+        original_read = Path.read_text
+
+        def read(source, *args, **kwargs):
+            if source == Path(server.__file__).resolve().parent / letter_path:
+                raise read_error
+            return original_read(source, *args, **kwargs)
+
+        for read_error in (FileNotFoundError("Missing letter"), PermissionError("Unreadable letter"),
+                           UnicodeDecodeError("utf-8", b"\xff", 0, 1, "Invalid letter encoding")):
+            with self.subTest(error=type(read_error).__name__), patch.object(Path, "read_text", new=read):
+                with self.assertRaisesRegex(click.ClickException, "Could not read participant material information_letter"):
+                    self.load_configuration(value)
+
+    def test_information_letter_empty_or_whitespace_only_source_is_rejected(self):
+        value = json.loads(Path("config/study_test.json").read_text())
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "empty-letter.html"
+            value["participant_materials"]["information_letter"] = str(source)
+            for content in ("", " \n\t\n"):
+                with self.subTest(content=content):
+                    source.write_text(content, encoding="utf-8")
+                    with self.assertRaisesRegex(click.ClickException, "Participant material information_letter is empty"):
+                        self.load_configuration(value)
+
+    def test_information_letter_text_changes_refuse_to_rewrite_immutable_metadata(self):
+        loaded = load_study_configuration(Path("config/study_test.json"))
+        initialize_study_run(self.engine, "test", loaded, STUDY_PROTOCOL_VERSION)
+        _, _, metadata = _run_tables("test")
+        with self.engine.connect() as connection:
+            original = connection.execute(select(metadata)).mappings().one()
+        for addition in ("<p>Changed information letter.</p>", "\n"):
+            with self.subTest(addition=addition):
+                changed = deepcopy(loaded)
+                changed["participant_materials"]["information_letter"]["text"] += addition
+                with self.assertRaisesRegex(ValueError, "different immutable metadata"):
+                    initialize_study_run(self.engine, "test", changed, STUDY_PROTOCOL_VERSION)
+                with self.engine.connect() as connection:
+                    self.assertEqual(connection.execute(select(metadata)).mappings().one(), original)
+        self.assertFalse(initialize_study_run(self.engine, "test", loaded, STUDY_PROTOCOL_VERSION))
 
     def test_timeout_defaults_and_custom_positive_integer_settings_are_snapshotted(self):
         value = json.loads(Path("config/study_test.json").read_text())

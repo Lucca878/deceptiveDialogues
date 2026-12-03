@@ -385,7 +385,7 @@ def load_study_configuration(path: Path) -> dict[str, Any]:
         # Snapshot the rendered exit source without changing the existing role instruction sources.
         material_paths.setdefault("unfinished_study_ended", "app/templates/unfinished_study_ended.html")
         material_paths.setdefault("study_phase", "app/templates/study_phase.html")
-        for material_name in ("consent", "general_instructions", "debriefing", "unfinished_study_ended", "study_phase"):
+        for material_name in ("consent", "information_letter", "general_instructions", "debriefing", "unfinished_study_ended", "study_phase"):
             material_path = material_paths.get(material_name)
             if not isinstance(material_path, str) or not material_path.strip():
                 raise click.ClickException(f"participant_materials.{material_name} must be a file path.")
@@ -393,11 +393,14 @@ def load_study_configuration(path: Path) -> dict[str, Any]:
             if not source_path.is_absolute():
                 source_path = workspace_root / source_path
             try:
-                text_snapshot = source_path.read_text(encoding="utf-8").strip()
+                text_snapshot = source_path.read_text(encoding="utf-8")
             except (OSError, UnicodeDecodeError) as error:
                 raise click.ClickException(f"Could not read participant material {material_name}: {error}") from error
-            if not text_snapshot:
+            if not text_snapshot.strip():
                 raise click.ClickException(f"Participant material {material_name} is empty.")
+            # Consent renders this exact source snapshot; retain the letter's surrounding whitespace too.
+            if material_name != "information_letter":
+                text_snapshot = text_snapshot.strip()
             snapshots[material_name] = {
                 "source": str(source_path.relative_to(workspace_root)) if source_path.is_relative_to(workspace_root) else str(source_path),
                 "text": text_snapshot,

@@ -1677,7 +1677,12 @@ def consent():
         if _screening_complete() and session.get("travel_screened_out") is not True:
             return redirect(url_for("instructions"))
         return redirect(url_for("travel_intro"))
-    return render_template("consent.html")
+    # Include the trusted configured snapshot, so the letter shown matches run metadata.
+    information_letter = STUDY_CONFIGURATION["participant_materials"]["information_letter"]
+    return render_template(
+        "consent.html",
+        information_letter_template=app.jinja_env.from_string(information_letter["text"]),
+    )
 
 
 @app.get("/start")

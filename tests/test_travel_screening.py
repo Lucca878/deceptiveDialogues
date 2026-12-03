@@ -46,10 +46,12 @@ class FormParser(HTMLParser):
         self.scripts = []
         self.forms = []
         self.buttons = []
+        self.structure = []
         self.feed(response.get_data(as_text=True))
 
     def handle_starttag(self, tag, attrs):
         attrs = dict(attrs)
+        self.structure.append((tag, attrs))
         if tag == "input":
             self.inputs.append(attrs)
         if tag == "h2":
@@ -60,6 +62,9 @@ class FormParser(HTMLParser):
             self.forms.append(attrs)
         if tag == "button":
             self.buttons.append(attrs)
+
+    def handle_endtag(self, tag):
+        self.structure.append((f"/{tag}", {}))
 
 
 class TravelScreeningTests(unittest.TestCase):
@@ -116,6 +121,114 @@ class TravelScreeningTests(unittest.TestCase):
                 self.assertEqual(response.status_code, 403)
                 self.assertIn("error", response.get_json())
         self.assertEqual(server.rooms, {})
+
+    def test_consent_has_native_collapsed_information_letter_before_consent_and_decisions(self):
+        response = self.client.get("/consent")
+        self.assertEqual(response.status_code, 200)
+        html = response.get_data(as_text=True)
+        form = FormParser(response)
+        details = [(index, attrs) for index, (tag, attrs) in enumerate(form.structure) if tag == "details"]
+        self.assertEqual(len(details), 1)
+        details_start, attributes = details[0]
+        self.assertNotIn("open", attributes)
+        self.assertEqual(form.structure[details_start + 1][0], "summary")
+        self.assertEqual(sum(tag == "summary" for tag, _ in form.structure), 1)
+        self.assertRegex(html, r"<summary\b[^>]*>\s*Information letter\s*</summary>")
+        details_end = form.structure.index(("/details", {}))
+        consent_start = next(index for index, (tag, attrs) in enumerate(form.structure)
+                             if tag == "div" and "consent-content" in attrs.get("class", "").split())
+        form_start = next(index for index, (tag, _) in enumerate(form.structure) if tag == "form")
+        self.assertLess(details_start, details_end)
+        self.assertLess(details_end, consent_start)
+        self.assertLess(consent_start, form_start)
+        original_consent = Path("app/templates/participant_materials/consent.html").read_text(encoding="utf-8").strip()
+        self.assertIn(original_consent, html[html.index("</details>"):html.index("<form")])
+        self.assertEqual(len(form.forms), 1)
+        self.assertEqual(form.forms[0]["method"].lower(), "post")
+        self.assertEqual(form.forms[0]["action"], "/consent")
+        self.assertEqual([(button["type"], button["name"], button["value"]) for button in form.buttons], [
+            ("submit", "decision", "accept"), ("submit", "decision", "deny"),
+        ])
+        self.assertRegex(html, r'value="accept">\s*Agree\s*</button>')
+        self.assertRegex(html, r'value="deny">\s*Deny\s*</button>')
+        self.assertEqual(form.inputs, [])
+        self.assertEqual(form.scripts, [])
+        with self.client.session_transaction() as browser_session:
+            self.assertNotIn("consent_accepted", browser_session)
+            participant_id = browser_session["participant_id"]
+        self.assertFalse(any(event["event_type"] == "consent_decided"
+                             for event in server.study_sessions[participant_id]["raw_events"]))
+
+    def test_information_letter_body_and_contact_links_are_rendered_inside_disclosure(self):
+        html = self.client.get("/consent").get_data(as_text=True)
+        letter = html[html.index("</summary>") + len("</summary>"):html.index("</details>")]
+        source = Path("app/templates/participant_materials/information_letter.html").read_text(encoding="utf-8")
+        self.assertIn(source.strip(), letter)
+        for heading in (
+            "THE DECEPTION GAME", "Researchers", "Introduction", "WHAT IS THIS STUDY ABOUT?",
+            "Purpose", "Background", "Nature and duration of the study",
+            "WHAT DOES PARTICIPATION IN THIS STUDY INVOLVE?", "Contents",
+            "Potential negative consequences of participation", "PARTICIPATION INFORMATION",
+            "Voluntariness of participation", "For personal data: What rights do I have?",
+            "Confidentiality", "Reward/Reimbursement", "Research Data Management Policy",
+            "Data processing", "Ethical Approval", "Participation", "Contact",
+        ):
+            with self.subTest(heading=heading):
+                self.assertTrue(any(f"<h{level}>{heading}</h{level}>" in letter for level in (2, 3, 4)))
+        for text in (
+            "will take ca. 30 minutes", "4.50 pounds", "hourly payment of 9 pounds",
+            "right to withdraw your data within 7 days", "TSB_RP2905",
+            "statistical software", "non-scientific purposes by other parties",
+        ):
+            self.assertIn(text, letter)
+        retention = "The anonymized research data will be stored safely for a period of 10 years."
+        self.assertEqual(letter.count(retention), 2)
+        self.assertIn(f"{retention} {retention}", letter)
+        self.assertIn('<a href="http://www.tilburguniversity.edu/privacy">www.tilburguniversity.edu/privacy</a>', letter)
+        contact_link = '<a href="mailto:Bennett.Kleinberg@tilburguniversity.edu">Bennett.Kleinberg@tilburguniversity.edu</a>'
+        self.assertEqual(letter.count(contact_link), 2)
+        # The approved body ends at Contact, without unrelated document footer titles.
+        self.assertTrue(source.rstrip().endswith(f"{contact_link}</p>"))
+
+    def test_information_letter_renders_configured_snapshot_and_escapes_participant_data(self):
+        marker = '<section id="configured-letter">Snapshot marker: {{ session["letter_test_value"] }}</section>'
+        with self.client.session_transaction() as browser_session:
+            browser_session["letter_test_value"] = '<img src=x onerror="alert(1)"> & participant'
+        material = server.STUDY_CONFIGURATION["participant_materials"]["information_letter"]
+        # Leave the source pointing at the real letter: only the loaded text changes.
+        with patch.dict(material, text=marker):
+            response = self.client.get("/consent")
+        self.assertEqual(response.status_code, 200)
+        html = response.get_data(as_text=True)
+        letter = html[html.index("</summary>"):html.index("</details>")]
+        self.assertIn('<section id="configured-letter">Snapshot marker:', letter)
+        self.assertIn('&lt;img src=x onerror=&#34;alert(1)&#34;&gt; &amp; participant', letter)
+        self.assertNotIn("<img", html)
+        self.assertNotIn("{{ session", html)
+        self.assertNotIn("Research Data Management Policy", letter)
+
+    def test_consent_decisions_need_no_letter_acknowledgement_and_keep_existing_behavior(self):
+        for decision in ("accept", "deny", "invalid", None):
+            with self.subTest(decision=decision):
+                self.client = server.app.test_client()
+                self.assertEqual(self.client.get("/consent").status_code, 200)
+                data = {} if decision is None else {"decision": decision}
+                response = self.client.post("/consent", data=data)
+                with self.client.session_transaction() as browser_session:
+                    participant_id = browser_session["participant_id"]
+                    self.assertEqual(browser_session.get("consent_accepted", False), decision == "accept")
+                events = [event for event in server.study_sessions[participant_id]["raw_events"]
+                          if event["event_type"] == "consent_decided"]
+                if decision == "accept":
+                    self.assert_redirect(response, "/travel-intro")
+                    self.assertEqual([event["event_data"] for event in events], [{"decision": "accept"}])
+                    self.accept_consent()
+                    self.assertEqual(len([event for event in server.study_sessions[participant_id]["raw_events"]
+                                          if event["event_type"] == "consent_decided"]), 1)
+                else:
+                    self.assertEqual(response.status_code, 200 if decision == "deny" else 400)
+                    self.assertEqual(events, [])
+                    self.assert_redirect(self.client.get("/travel-intro"), "/consent")
 
     def test_exact_city_ids_names_order_and_complete_rendered_form(self):
         self.assertEqual(server.CANDIDATE_CITIES, EXPECTED_CITIES)
