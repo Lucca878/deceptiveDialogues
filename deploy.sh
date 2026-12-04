@@ -28,7 +28,7 @@ if [ -d /var/lib/study2/test ]; then
 	rmdir /var/lib/study2/test
 fi
 # DEVELOPMENT ONLY: reset all three TEST run tables, deleting finished/unfinished events and the old snapshot.
-sudo -u www-data env TURNSTILE_ENABLED=true STUDY_RUN_ID=test STUDY_DATABASE_URL=sqlite:////var/lib/study2/study2.sqlite .venv/bin/flask --app server init-study-run --run-id test --config config/study_test.json --protocol-version dialogue_v7 --application-revision "$(git rev-parse --short HEAD)" --replace-existing
+sudo -u www-data env TURNSTILE_ENABLED=true STUDY_RUN_ID=test STUDY_DATABASE_URL=sqlite:////var/lib/study2/study2.sqlite .venv/bin/flask --app server init-study-run --run-id test --config config/study_test.json --protocol-version dialogue_v8 --application-revision "$(git rev-parse --short HEAD)" --replace-existing
 # Keep the newly created SQLite database private and writable by the service account.
 chown www-data:www-data /var/lib/study2/study2.sqlite
 chmod 0640 /var/lib/study2/study2.sqlite

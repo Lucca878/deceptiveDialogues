@@ -25,6 +25,8 @@ PARTICIPANT_COLUMNS = (
     "room_id", "room_code", "role", "condition", "task_skill", "task_difficulty",
     "task_motivation", "strategy", "additional_feedback",
     "departure_status", "termination_reason", "departed_participant_id",
+    "screened_out", "screened_out_at", "screenout_reason",
+    "screening_visited_city_count", "screening_not_visited_city_count",
     "study_phase_duration_seconds", "phase_announcement_duration_seconds",
     "attention_check_duration_seconds", "phase_events", "attention_checks",
 ) + tuple(
@@ -86,6 +88,16 @@ PAGE_DURATION_COLUMNS = {
 def _timestamp(value: Any) -> str | None:
     """Normalize typed database timestamps to ISO text for JSON exports."""
     return value.isoformat() if isinstance(value, datetime) else value
+
+
+def _utc_timestamp(value: Any) -> str | None:
+    """Keep screen-out times explicitly UTC, including SQLite's naive UTC values."""
+    if value is None:
+        return None
+    timestamp = datetime.fromisoformat(value) if isinstance(value, str) else value
+    if timestamp.tzinfo is None:
+        timestamp = timestamp.replace(tzinfo=timezone.utc)
+    return timestamp.astimezone(timezone.utc).isoformat()
 
 
 def _ordered_events(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -223,19 +235,21 @@ def _page_visits(events: list[dict[str, Any]], participant_id: str) -> list[dict
 
 
 def _screening_event(events: list[dict[str, Any]], participant_id: str) -> dict[str, Any] | None:
-    """Return this participant's eligible screening event with its answer data."""
+    """Return recorded screening answers without inventing eligible-only fields."""
     event = next((
         item for item in events
-        if item.get("participant_id") == participant_id and item["event_type"] == "screening_completed"
+        if item.get("participant_id") == participant_id
+        and item["event_type"] in {"screening_completed", "screened_out"}
     ), None)
     if event is None:
         return None
     data = event["event_data"]
     return {
-        "submission_id": data["submission_id"],
+        # A screen-out has neither an eligible submission ID nor a sampled claim order.
+        **({"submission_id": data["submission_id"], "claim_order": list(data["claim_order"])}
+           if event["event_type"] == "screening_completed" else {}),
         "version": data["screening_version"],
         "submitted_at": _timestamp(event.get("occurred_at")),
-        "claim_order": list(data["claim_order"]),
         "answers": [
             {"city_id": city_id, "visited": answer["visited"], "familiarity": answer["familiarity"]}
             for city_id, answer in sorted(data["answers"].items())
@@ -317,6 +331,10 @@ def _participant_records(events: list[dict[str, Any]], run_id: str) -> list[dict
             event for event in participant_events if event["event_type"] == "study_terminated"
         ), None)
         termination_data = termination["event_data"] if termination else {}
+        screenout = next((
+            event for event in participant_events if event["event_type"] == "screened_out"
+        ), None)
+        screenout_data = screenout["event_data"] if screenout else {}
         phase_events = _phase_records([
             event for event in events
             if event.get("participant_id") == participant_id
@@ -344,6 +362,12 @@ def _participant_records(events: list[dict[str, Any]], run_id: str) -> list[dict
             "departure_status": termination_data.get("departure_status"),
             "termination_reason": termination_data.get("reason"),
             "departed_participant_id": termination_data.get("departed_participant_id"),
+            # Absence of the event is unknown, even for an otherwise completed study.
+            "screened_out": True if screenout else None,
+            "screened_out_at": _utc_timestamp(screenout.get("occurred_at")) if screenout else None,
+            "screenout_reason": screenout_data.get("reason"),
+            "screening_visited_city_count": screenout_data.get("visited_city_count"),
+            "screening_not_visited_city_count": screenout_data.get("not_visited_city_count"),
             "study_phase_duration_seconds": _interval_total([
                 visit for visit in page_visits if visit["page_name"] == "study-phase"
             ]),

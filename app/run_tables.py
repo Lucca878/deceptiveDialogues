@@ -29,7 +29,7 @@ from city_candidates import CANDIDATE_CITIES, CANDIDATE_CITIES_SOURCE
 
 RUN_ID_PATTERN = re.compile(r"^[a-z][a-z0-9_]{0,31}$")
 RAW_TABLE_SCHEMA_VERSION = 1
-STUDY_PROTOCOL_VERSION = "dialogue_v7"
+STUDY_PROTOCOL_VERSION = "dialogue_v8"
 
 
 def _table_names(run_id: str) -> tuple[str, str]:

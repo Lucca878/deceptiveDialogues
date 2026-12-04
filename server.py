@@ -402,6 +402,11 @@ def record_study_page_visit(response):
     participant_id = _ensure_participant_id()
     _record_page_visit(participant_id, page_name, _utc_timestamp())
     with rooms_lock:
+        state = study_sessions[participant_id]
+        if state.get("screened_out_event_id"):
+            # The transition just closed the prior visit; the current page must remain mutable.
+            if not _persist_screened_out_participant(participant_id):
+                return app.make_response(_timeout_retry_response())
         room, pid = _bound_room(session.get("room_code", ""))
         if room is not None and room.get("termination"):
             if not _persist_unfinished_room(room):
@@ -647,6 +652,42 @@ def _close_timeout_page_visit(state, ended_at):
         if event is not None:
             event.update(ended_at=ended_at, duration_seconds=duration)
         state["open_page_visit"] = None
+
+
+def _persist_screened_out_participant(participant_id):
+    """Called under rooms_lock; archive closed, unpaired events without discarding the buffer."""
+    state = study_sessions.get(participant_id)
+    if not state or not state.get("screened_out_event_id"):
+        # A cookie alone cannot prove that the private screening outcome was saved.
+        return False
+    saved = state.setdefault("unfinished_saved_event_ids", set())
+    visit = state.get("open_page_visit")
+    open_event_id = visit.get("event_id") if visit else None
+    pending = [
+        event for event in state.get("raw_events", [])
+        if event["event_id"] not in saved
+        and event["event_id"] != open_event_id
+        # Never freeze an interval that a later page transition still needs to close.
+        and not (event.get("started_at") is not None and event.get("ended_at") is None)
+    ]
+    if not pending:
+        return True
+    try:
+        # Serialize insertion and saved-ID bookkeeping so concurrent retries stay append-only.
+        persist_unfinished_raw_events(db.engine, app.config["STUDY_RUN_ID"], pending)
+    except Exception:
+        # Retain all events for retry and never log private answers or exception payloads.
+        return False
+    saved.update(event["event_id"] for event in pending)
+    return True
+
+
+def _screened_out_redirect():
+    """Retry pending archival before acknowledging an already rejected screening."""
+    with rooms_lock:
+        if not _persist_screened_out_participant(session.get("participant_id")):
+            return _timeout_retry_response()
+    return redirect(url_for("screened_out_cities"))
 
 
 def _persist_unfinished_room(room):
@@ -1736,7 +1777,7 @@ def consent_decision():
 @consent_required
 def travel_intro():
     if session.get("travel_screened_out") is True:
-        return redirect(url_for("screened_out_cities"))
+        return _screened_out_redirect()
     if _screening_complete():
         return redirect(url_for("instructions"))
     return render_template("travel_intro.html")
@@ -1746,7 +1787,7 @@ def travel_intro():
 @consent_required
 def begin_travel_screening():
     if session.get("travel_screened_out") is True:
-        return redirect(url_for("screened_out_cities"))
+        return _screened_out_redirect()
     if _screening_complete():
         return redirect(url_for("instructions"))
     session["travel_intro_seen"] = True
@@ -1757,8 +1798,14 @@ def begin_travel_screening():
 @app.route("/travel-cities", methods=["GET", "POST"])
 @consent_required
 def travel_cities():
-    if session.get("travel_screened_out") is True:
-        return redirect(url_for("screened_out_cities"))
+    with rooms_lock:
+        # Concurrent requests can carry a cookie issued before the rejection was recorded.
+        screened_out = session.get("travel_screened_out") is True or bool(
+            study_sessions.get(session.get("participant_id"), {}).get("screened_out_event_id")
+        )
+    if screened_out:
+        session["travel_screened_out"] = True
+        return _screened_out_redirect()
     if session.get("travel_intro_seen") is not True:
         return redirect(url_for("travel_intro"))
     if _screening_complete():
@@ -1781,6 +1828,12 @@ def travel_cities():
             session.pop("instructions_complete", None)
             if yes_count >= 5 and len(CANDIDATE_CITIES) - yes_count >= 5:
                 with rooms_lock:
+                    # Recheck after validation so a concurrent rejection cannot become an eligible submission.
+                    if study_sessions.get(session.get("participant_id"), {}).get("screened_out_event_id"):
+                        session["travel_screened_out"] = True
+                        if not _persist_screened_out_participant(session.get("participant_id")):
+                            return _timeout_retry_response()
+                        return redirect(url_for("screened_out_cities"))
                     # Only server-generated IDs select records. Ignore extra form
                     # keys, including IDs, timestamps, versions and truth fields.
                     submission_id = token_hex(32)
@@ -1839,13 +1892,40 @@ def travel_cities():
                     travel_screened_out=False,
                 )
                 return redirect(url_for("instructions"))
-            session.pop("travel_screening_complete", None)
-            session["travel_screened_out"] = True
-            _update_study_session(
-                session.get("participant_id"),
-                screening_complete_version=None,
-                travel_screened_out=True,
-            )
+            participant_id = _ensure_participant_id()
+            with rooms_lock:
+                participant_state = study_sessions[participant_id]
+                if not participant_state.get("screened_out_event_id"):
+                    screened_out_at = _utc_timestamp()
+                    # Freeze questionnaire timing at rejection, even if the redirect is never followed.
+                    _close_timeout_page_visit(participant_state, screened_out_at)
+                    event = _new_raw_event(
+                        "screened_out",
+                        {
+                            "reason": "travel_eligibility",
+                            "screening_version": SCREENING_VERSION,
+                            "eligible": False,
+                            "visited_city_count": yes_count,
+                            "not_visited_city_count": len(CANDIDATE_CITIES) - yes_count,
+                            "answers": {
+                                city_id: {
+                                    "visited": values[f"visited_{city_id}"],
+                                    "familiarity": int(values[f"familiarity_{city_id}"]),
+                                }
+                                for city_id, _, _ in CANDIDATE_CITIES
+                            },
+                        },
+                        participant_id=participant_id,
+                        occurred_at=screened_out_at,
+                    )
+                    participant_state["raw_events"].append(event)
+                    # Keep the original outcome and event ID through failed writes and repeated POSTs.
+                    participant_state["screened_out_event_id"] = event["event_id"]
+                participant_state.update(screening_complete_version=None, travel_screened_out=True)
+                session.pop("travel_screening_complete", None)
+                session["travel_screened_out"] = True
+                if not _persist_screened_out_participant(participant_id):
+                    return _timeout_retry_response()
             return redirect(url_for("screened_out_cities"))
 
     return render_template("travel_cities.html", cities=CANDIDATE_CITIES, values=values, errors=errors), 400 if errors else 200
@@ -1975,6 +2055,9 @@ def role_instructions():
 def screened_out_cities():
     if session.get("travel_screened_out") is not True:
         return redirect(url_for("travel_intro"))
+    with rooms_lock:
+        if not _persist_screened_out_participant(session.get("participant_id")):
+            return _timeout_retry_response()
     return render_template("screened_out.html")
 
 

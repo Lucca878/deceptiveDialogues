@@ -163,6 +163,11 @@ class RawEventExportTests(unittest.TestCase):
         self.assertEqual(interviewer_row["screening_liverpool_visited"], "yes")
         self.assertEqual(interviewer_row["screening_liverpool_familiarity"], "4")
         self.assertEqual(interviewer_row["dialogue_duration_seconds"], "400.0")
+        screenout_fields = ("screened_out", "screened_out_at", "screenout_reason",
+                            "screening_visited_city_count", "screening_not_visited_city_count")
+        for field in screenout_fields:
+            self.assertEqual(interviewer_row[field], "")
+            self.assertEqual(interviewee_row[field], "")
         for field in ("departure_status", "termination_reason", "departed_participant_id"):
             self.assertEqual(interviewer_row[field], "")
             self.assertEqual(interviewee_row[field], "")
@@ -192,6 +197,9 @@ class RawEventExportTests(unittest.TestCase):
             item for item in complete_json["participants"]
             if item["participant_id"] == "participant-interviewer"
         )
+        for participant in complete_json["participants"]:
+            for field in screenout_fields:
+                self.assertIsNone(participant[field])
         self.assertEqual(interviewer_json["page_visits"][0], {
             "page_name": "verification",
             "entered_at": "2026-01-01T10:00:00.000+00:00",
@@ -557,6 +565,109 @@ class RawEventExportTests(unittest.TestCase):
             for role in ("interviewer", "interviewee"):
                 self.assertIsNone(dialogues[1][f"{role}_report_inappropriate"])
 
+    def test_roomless_screenout_exports_answers_counts_utc_and_verification_id_without_fabricated_completion(self):
+        answers = {
+            city_id: {"visited": "yes" if index < 4 else "no", "familiarity": index % 7 + 1}
+            for index, (city_id, _, _) in enumerate(CANDIDATE_CITIES)
+        }
+        events = []
+        for label, prolific_id in (("captured", "synthetic-prolific-screenout"), ("absent", None)):
+            participant_id = f"screenout-{label}"
+            for event in self.events:
+                if event["participant_id"] != "participant-interviewer" or event["event_type"] not in {
+                    "human_verification_completed", "study_started", "consent_decided",
+                }:
+                    continue
+                data = dict(event["event_data"])
+                if event["event_type"] == "human_verification_completed":
+                    data["prolific_id"] = prolific_id
+                events.append({**event, "event_id": f"{label}-{event['event_id']}",
+                               "participant_id": participant_id, "event_data": data})
+            events.append({
+                "event_id": f"screenout-{label}", "event_type": "screened_out",
+                "participant_id": participant_id,
+                # SQLite reads this UTC timestamp back without timezone information.
+                "occurred_at": "2026-01-01T10:02:00+00:00",
+                "event_data": {
+                    "reason": "travel_eligibility", "screening_version": server.SCREENING_VERSION,
+                    "eligible": False, "visited_city_count": 4, "not_visited_city_count": 16,
+                    "answers": answers,
+                },
+            })
+        persist_unfinished_raw_events(self.engine, "test", events)
+        unfinished = Table("unfinished_test", MetaData(), autoload_with=self.engine)
+        with self.engine.connect() as connection:
+            before = list(connection.execute(select(unfinished).order_by(unfinished.c.event_id)).mappings())
+        with tempfile.TemporaryDirectory() as directory, server.app.app_context():
+            output = Path(directory)
+            self.assertEqual(export_raw_study(output, "test", self.engine, unfinished=True),
+                             {"participants": 2, "rooms": 0, "dialogues": 0})
+            complete = json.loads(next(output.glob("unfinished_complete_test_*.json")).read_text())
+            self.assertEqual(complete["rooms"], [])
+            self.assertEqual(list(output.glob("unfinished_room_*")), [])
+            with next(output.glob("unfinished_participants_test_*.csv")).open(encoding="utf-8-sig", newline="") as source:
+                reader = csv.DictReader(source)
+                csv_rows = {row["participant_id"]: row for row in reader}
+                for field in ("screened_out", "screened_out_at", "screenout_reason",
+                              "screening_visited_city_count", "screening_not_visited_city_count"):
+                    self.assertEqual(reader.fieldnames.count(field), 1)
+            with next(output.glob("unfinished_rooms_test_*.csv")).open(encoding="utf-8-sig", newline="") as source:
+                self.assertEqual(list(csv.DictReader(source)), [])
+            for participant in complete["participants"]:
+                row = csv_rows[participant["participant_id"]]
+                captured = participant["participant_id"] == "screenout-captured"
+                self.assertEqual(participant["prolific_id"], "synthetic-prolific-screenout" if captured else None)
+                self.assertEqual(row["prolific_id"], "synthetic-prolific-screenout" if captured else "")
+                self.assertIs(participant["screened_out"], True)
+                self.assertEqual(row["screened_out"], "True")
+                self.assertEqual(participant["screened_out_at"], "2026-01-01T10:02:00+00:00")
+                self.assertEqual(row["screened_out_at"], participant["screened_out_at"])
+                self.assertEqual(participant["screenout_reason"], "travel_eligibility")
+                self.assertEqual(row["screenout_reason"], "travel_eligibility")
+                self.assertEqual(participant["screening_visited_city_count"], 4)
+                self.assertEqual(participant["screening_not_visited_city_count"], 16)
+                self.assertEqual(row["screening_visited_city_count"], "4")
+                self.assertEqual(row["screening_not_visited_city_count"], "16")
+                self.assertEqual(set(participant["screening"]), {"version", "submitted_at", "answers"})
+                self.assertEqual(participant["screening"]["version"], server.SCREENING_VERSION)
+                reconstructed = {answer["city_id"]: {key: answer[key] for key in ("visited", "familiarity")}
+                                 for answer in participant["screening"]["answers"]}
+                self.assertEqual(reconstructed, answers)
+                for city_id, answer in answers.items():
+                    self.assertEqual(participant[f"screening_{city_id}_visited"], answer["visited"])
+                    self.assertEqual(participant[f"screening_{city_id}_familiarity"], answer["familiarity"])
+                    self.assertEqual(row[f"screening_{city_id}_visited"], answer["visited"])
+                    self.assertEqual(row[f"screening_{city_id}_familiarity"], str(answer["familiarity"]))
+                for field in ("room_id", "room_code", "role", "condition", "departure_status",
+                              "termination_reason", "departed_participant_id", "study_completed_at"):
+                    self.assertIsNone(participant[field])
+                    self.assertEqual(row[field], "")
+                self.assertNotIn("claim_order", participant)
+            export_run_tables(output, "test", self.engine, unfinished=True)
+            raw = json.loads((output / "unfinished_test.json").read_text())
+            self.assertFalse(any(event["event_type"] in {"screening_completed", "room_paired", "study_completed", "study_terminated"}
+                                 for event in raw))
+            metadata = json.loads((output / "metadata_test.json").read_text())[0]
+            self.assertEqual(metadata["protocol_version"], "dialogue_v2")
+            self.assertEqual(metadata["schema_version"], 1)
+        with self.engine.connect() as connection:
+            self.assertEqual(list(connection.execute(select(unfinished).order_by(unfinished.c.event_id)).mappings()), before)
+
+    def test_unfinished_timeout_participants_keep_screenout_fields_nullable(self):
+        self.unfinished_events()
+        with tempfile.TemporaryDirectory() as directory, server.app.app_context():
+            output = Path(directory)
+            export_raw_study(output, "test", self.engine, unfinished=True)
+            complete = json.loads(next(output.glob("unfinished_complete_test_*.json")).read_text())
+            with next(output.glob("unfinished_participants_test_*.csv")).open(encoding="utf-8-sig", newline="") as source:
+                rows = {row["participant_id"]: row for row in csv.DictReader(source)}
+            for participant in complete["participants"]:
+                self.assertIn(participant["departure_status"], {"left", "partner_left"})
+                for field in ("screened_out", "screened_out_at", "screenout_reason",
+                              "screening_visited_city_count", "screening_not_visited_city_count"):
+                    self.assertIsNone(participant[field])
+                    self.assertEqual(rows[participant["participant_id"]][field], "")
+
     def test_unfinished_table_exports_keep_metadata_identical_and_do_not_mix_stores(self):
         events = self.unfinished_events()
         with tempfile.TemporaryDirectory() as directory, server.app.app_context():
@@ -707,7 +818,7 @@ class RawEventExportTests(unittest.TestCase):
                 self.assertEqual(participants[participant["participant_id"]][field], "")
 
     def test_partial_final_export_preserves_early_check_before_later_phase_completion(self):
-        # A separate v7 run contains only events closed at the interviewee's early handoff.
+        # A separate current-protocol run contains only events closed at the interviewee's early handoff.
         initialize_study_run(self.engine, "final", {"dialogue_count": 10}, STUDY_PROTOCOL_VERSION)
         facts = {"phase_id": "final", "phase_index": 3, "feedback_enabled": False}
         early = [event for event in self.events if event["event_type"] in {"room_paired", "study_started"}]
@@ -771,7 +882,7 @@ class RawEventExportTests(unittest.TestCase):
                     self.assertEqual(row["interviewer_attention_check_selected_city_id"], "bristol")
                     self.assertEqual(participants["participant-interviewer"]["attention_check_duration_seconds"], 5.0)
                 metadata = json.loads((output / "metadata_final.json").read_text())[0]
-                self.assertEqual(metadata["protocol_version"], "dialogue_v7")
+                self.assertEqual(metadata["protocol_version"], "dialogue_v8")
                 self.assertEqual(metadata["schema_version"], 1)
 
     def test_dynamic_question_columns_keep_observed_turns_and_use_recorded_not_runtime_n(self):

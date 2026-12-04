@@ -4,7 +4,7 @@ Web interface for a game-based study collecting deceptive and truthful dialogues
 Two anonymous participants chat by text: an interviewer asks questions trying to
 determine credibility, the interviewee tries to convince them (truthfully or not).
 
-**Status:** Flask serves the study flow, pairs participants, and enforces the dialogue protocol. Active rooms and chats remain in process memory. Finished study records are archived to SQLite when feedback is submitted; message-inactivity termination immediately archives both participants' accumulated records separately. The browser does not receive private condition, correctness, or interviewer question-category data unless the protocol permits it.
+**Status:** Flask serves the study flow, pairs participants, and enforces the dialogue protocol. Active rooms and chats remain in process memory. Finished study records are archived to SQLite when feedback is submitted; message-inactivity termination immediately archives both participants' accumulated records separately. Valid but ineligible travel questionnaires immediately archive the unpaired participant's closed records to the unfinished store. The browser does not receive private condition, correctness, or interviewer question-category data unless the protocol permits it.
 
 ## Requirements
 
@@ -88,7 +88,7 @@ storage and protocol limitations remain unchanged.
 
 The study flow is landing → consent → travel introduction → one questionnaire at `/travel-cities` → shared explanation at `/instructions` → **Find a partner** → automatic matching at `/room` → private instructions at `/role-instructions` → each selects **I'm ready** → chat at `/dialogue` only when both are ready. England eligibility is handled by Prolific only; the app asks no location question. The questionnaire loads its ordered city list from [config/city_candidates.json](config/city_candidates.json) through [city_candidates.py](city_candidates.py); run metadata snapshots each city's ID, display name, country, and order. The current list has 20 English cities with stable slug IDs. For every city, participants must answer Yes/No to visiting in the past 3 years and rate familiarity from 1 to 7. The server validates all 40 fields before checking eligibility: at least five Yes and at least five No answers are required (5–15 Yes inclusive). Familiarity does not affect eligibility. Invalid or missing answers return HTTP 400 with valid selections preserved, not a screen-out. The form needs no JavaScript.
 
-Eligible questionnaire submissions are retained privately in `screening_submissions`, an in-process dictionary protected by `rooms_lock`. Each opaque, server-generated random submission ID selects a record containing `version`, a server UTC ISO `timestamp`, and `answers`: all 20 canonical city IDs mapped to `visited` (`yes`/`no`) and `familiarity` (integer 1–7). Invalid or ineligible submissions create no eligible record. The signed, readable browser session contains only the opaque `screening_submission_id` reference alongside existing progress/ownership fields, never city answers or the submission timestamp. Each room privately maps its participant IDs to their own submission IDs in `screening_submission_ids`; room APIs, chat responses and partner pages do not expose these references or answers. No claims, truth assignments, export or database persistence are added by this retention step.
+Eligible questionnaire submissions are retained privately in `screening_submissions`, an in-process dictionary protected by `rooms_lock`. Each opaque, server-generated random submission ID selects a record containing `version`, a server UTC ISO `timestamp`, and `answers`: all 20 canonical city IDs mapped to `visited` (`yes`/`no`) and `familiarity` (integer 1–7). Invalid or ineligible submissions create no eligible record. The signed, readable browser session contains only the opaque `screening_submission_id` reference alongside existing progress/ownership fields, never city answers or the submission timestamp. Each room privately maps its participant IDs to their own submission IDs in `screening_submission_ids`; room APIs, chat responses and partner pages do not expose these references or answers. Eligible records feed the normal `screening_completed` event; valid ineligible answers instead persist immediately through the separate `screened_out` contract described below, without a sampled claim order or room.
 
 A current versioned completion marker **and a retained record of the current version** are required to open instructions, room, dialogue, or any room API. If process memory is lost on restart, or the version changes, participants must repeat screening even if their signed cookies still contain completed flags. Refreshes, GET `/start`, return visits and renewed consent preserve an existing eligible record and reference. Re-screening replaces only that owner's reference, never another participant's data; previous records remain in memory until restart, with no expiry or cleanup mechanism yet. Consent and the introduction remain prerequisites, and screen-out remains in force on return visits in the same session. Clearing cookies loses the reference without deleting retained records and can reset this prototype state; Prolific identity is not yet authenticated by the app. Storage is single-process only: separate workers would not share submissions or rooms.
 
@@ -225,11 +225,11 @@ Flask serves the study pages and temporarily holds active screening submissions,
 
 ## Data collection
 
-The active collection stores run-specific events and metadata in the configured database: `raw_<run_id>` for the normal finished flow, `unfinished_<run_id>` for pairs terminated by message inactivity, and shared `metadata_<run_id>`. Active room state is still process-memory only, so a restart clears ongoing sessions; committed records remain in the configured database. Exports select one event store, never merge the two. Downloading the SQLite database file alone does **not** create CSV/JSON exports.
+The active collection stores run-specific events and metadata in the configured database: `raw_<run_id>` for the normal finished flow, `unfinished_<run_id>` for pairs terminated by message inactivity and unpaired travel screen-outs, and shared `metadata_<run_id>`. Active room state is still process-memory only, so a restart clears ongoing sessions; committed records remain in the configured database. Exports select one event store, never merge the two. Downloading the SQLite database file alone does **not** create CSV/JSON exports.
 
 ### Target raw-event design
 
-The run-specific tables, initializer, and raw-derived participant/room exports are implemented. The server buffers `human_verification_completed`, `study_started`, `consent_decided`, `screening_completed`, `instructions_completed`, `page_visit`, `room_paired`, `participant_ready`, `dialogue_started`, `message_sent`, `question_type_assigned`, `question_heat_rated`, `dialogue_report_recorded`, `dialogue_completed`, `judgement_submitted`, `dialogue_continued`, `feedback_submitted`, and `study_completed` events in memory. The message-inactivity contract adds `message_timeout_prompted`, `message_presence_confirmed`, and `study_terminated`; phases add `phase_started`, `phase_completed`, `phase_ready`, and `attention_check_submitted` (described below). Normal completion incrementally saves closed events for both participants at feedback and completion handoff, and on subsequent accepted check/Continue actions once feedback persistence has begun. Open page visits and judgement intervals are withheld until closed; the handoff closes that participant's final page interval and saves `study_completed`. Terminated pairs instead save immediately and on later exit/debriefing/handoff actions to the unfinished table. Repeated persistence uses opaque event IDs to avoid duplicate rows.
+The run-specific tables, initializer, and raw-derived participant/room exports are implemented. The server buffers `human_verification_completed`, `study_started`, `consent_decided`, `screening_completed`, `instructions_completed`, `page_visit`, `room_paired`, `participant_ready`, `dialogue_started`, `message_sent`, `question_type_assigned`, `question_heat_rated`, `dialogue_report_recorded`, `dialogue_completed`, `judgement_submitted`, `dialogue_continued`, `feedback_submitted`, and `study_completed` events in memory. The message-inactivity contract adds `message_timeout_prompted`, `message_presence_confirmed`, and `study_terminated`; phases add `phase_started`, `phase_completed`, `phase_ready`, and `attention_check_submitted`; travel ineligibility adds `screened_out` (described below). Normal completion incrementally saves closed events for both participants at feedback and completion handoff, and on subsequent accepted check/Continue actions once feedback persistence has begun. Open page visits and judgement intervals are withheld until closed; the handoff closes that participant's final page interval and saves `study_completed`. Terminated pairs instead save immediately and on later exit/debriefing/handoff actions to the unfinished table. Travel screen-outs immediately save that unpaired participant's closed events there. Repeated persistence uses opaque event IDs to avoid duplicate rows.
 
 - Each newly initialized run has three tables: `raw_<run_id>`, `unfinished_<run_id>`, and `metadata_<run_id>`. For the test run these are `raw_test`, `unfinished_test`, and `metadata_test`. Legacy two-table runs remain exportable without migration.
 - The raw table includes `event_id`, `study_run_id`, `participant_id`, `room_id`, `room_code`, `event_type`, `dialogue_number`, `turn_number`, `occurred_at`, `started_at`, `ended_at`, `duration_seconds`, and `event_data`. Fields that do not apply to an event are nullable. `study_run_id` is assigned by the table's default and is not sent by the server.
@@ -238,14 +238,94 @@ The run-specific tables, initializer, and raw-derived participant/room exports a
 - The server and browser room API now use `participant_id` only for the stable internal ID and `room_participant_id` for room membership. Existing signed cookies with `study_session_id` migrate to `participant_id` without changing the value. All persisted study data uses run-specific raw event tables.
 - `event_data` is one structured JSON object per event, containing event-specific values. `message_sent` stores the message text and role; `question_type_assigned` refers to its question's `event_id`; `question_heat_rated` is recorded by the interviewee after answering, with `target_event_id` referencing the interviewer question and integer `heat_rating` from 1 (very cold) to 5 (very hot; felt like it might expose them); `judgement_submitted` stores judgement, confidence, and correctness.
 - The first study event is `human_verification_completed`. Human verification is required for every run. The Prolific ID is captured from the incoming link in server memory and included in that event; it is not copied into the signed cookie.
-- Events receive server UTC timestamps when actions occur. Normal studies stay in memory until either participant's feedback persistence; terminated pairs are committed at detection. The completion handoff records each participant's final timing independently. A process restart loses active in-memory state and events not yet committed, including withheld open intervals; database records cannot restore active rooms. A committed normal-flow room may therefore contain only one participant's final check, feedback or completion.
+- Events receive server UTC timestamps when actions occur. Normal studies stay in memory until either participant's feedback persistence; terminated pairs are committed at detection, and travel screen-outs at the accepted ineligible questionnaire. The completion handoff records each participant's final timing independently. A process restart loses active in-memory state and events not yet committed, including withheld open intervals; database records cannot restore active rooms. A committed normal-flow room may therefore contain only one participant's final check, feedback or completion.
 - `room_paired` records both stable participant IDs, their assigned roles, the assigned `condition`, `room_id`, and generated `room_code`. `dialogue_started` records `started_at`, `dialogue_number`, and the claim, city ID, truth status, and interviewee participant ID. `message_sent` records the stable actor ID, role, message text, dialogue number, and turn number. `question_type_assigned` records the category and its target message `event_id`; `question_heat_rated` records the interviewee's 1–5 rating against that question. Under `dialogue_v5`, the interviewer may type/send the next question while the interviewee rates the previous question, provided the interviewer's own category is complete. The interviewee must record that rating before typing/sending their next answer; its target remains the previous question even if the next question has arrived. Final judgement still requires the final rating. Message-writing deadlines follow these actionable turns: partner rating does not pause the interviewer, while the interviewee's own rating time is excluded. Event fields and export columns are unchanged. `dialogue_completed` and `judgement_submitted` carry intervals needed for their duration columns; `page_visit` intervals produce participant page-duration totals.
 - The metadata table stores the run ID, creation time, schema and protocol versions, application revision, and an immutable configuration snapshot. The snapshot includes the ordered city candidate IDs, display names, countries, and source path from `config/city_candidates.json`; the allocation method and condition names; and the source path and full text of every condition/role instruction variant. It also records dialogue/question counts, screening version and allowed question types, but never secrets or participant-level assignments.
 - The consent page includes a collapsed, expandable information-letter disclosure. Its separate source is configured by `participant_materials.information_letter` in [config/study_test.json](config/study_test.json), currently [app/templates/participant_materials/information_letter.html](app/templates/participant_materials/information_letter.html). When `participant_materials` is configured, this path is required: missing/invalid paths, unreadable files and empty or whitespace-only text are rejected; there is no fallback letter. The existing behavior when the entire `participant_materials` setting is absent is unchanged.
-- At run initialization, `configuration.participant_materials.information_letter` is stored in metadata as an object with `source` (string: configured source path, relative to the workspace where applicable) and `text` (string: the complete UTF-8 template source, including surrounding whitespace). Consent renders that loaded `text` snapshot as a trusted application template, rather than rereading a separate template file; this records the exact source used for the disclosure, not rendered HTML or browser-supplied content. There are no new raw-event fields, event types or export columns; raw schema **1** and protocol **dialogue_v7** are unchanged. Existing runs retain their original snapshots. Adding the letter or changing its path/text requires a **fresh run ID**: immutable-metadata comparison refuses reinitialization of an existing run with the changed snapshot without modifying its records; do not reset retained data.
+- At run initialization, `configuration.participant_materials.information_letter` is stored in metadata as an object with `source` (string: configured source path, relative to the workspace where applicable) and `text` (string: the complete UTF-8 template source, including surrounding whitespace). Consent renders that loaded `text` snapshot as a trusted application template, rather than rereading a separate template file; this records the exact source used for the disclosure, not rendered HTML or browser-supplied content. That materials change alone added no raw-event fields, event types or export columns and retained raw schema **1** and protocol **dialogue_v7**; the later screen-out contract below requires **dialogue_v8**. Existing runs retain their original snapshots. Adding the letter or changing its path/text requires a **fresh run ID**: immutable-metadata comparison refuses reinitialization of an existing run with the changed snapshot without modifying its records; do not reset retained data.
 - The canonical `export-study` command derives participant and room CSV/JSON files from `raw_<run_id>`, not the legacy tables. The room-wide export remains one row per dialogue, with columns such as `interviewer_message_5`, `question_type_interviewer_message_5`, `question_heat_interviewer_message_5`, and `interviewee_message_5`; `dialogue_number` identifies which dialogue that row represents. Older runs without `question_heat_rated` events export an empty rating cell. Output headers use lowercase `snake_case`, including `prolific_id`, `interviewee_participant_id`, and `judgement`. The separate `export-study-tables` command writes the raw and metadata database tables directly as CSV and JSON.
-- Initialize a **new run ID**, for example `flask --app server init-study-run --run-id phases_v7 --config config/study_test.json --protocol-version dialogue_v7`, and set the service's `STUDY_RUN_ID` to that same fresh ID before collection. The CLI defaults to `dialogue_v7` when the protocol option is omitted. It creates all three run tables and the immutable effective configuration snapshot. Repeating matching configuration is safe; changed configuration/protocol/schema versions and partial initialization are refused without modifying existing data. No existing-run migration is supported. `RAW_TABLE_SCHEMA_VERSION` remains **1**: these changes affect events and timing, not table columns. `dialogue_v4` introduced timeouts/termination; `dialogue_v5` permits hot/cold ratings to overlap the next interviewer question; `dialogue_v6` introduces configurable phases, questions and attention checks; `dialogue_v7` makes final completion independent per role and incrementally persists closed events. Protocol labels are not runtime feature flags. Earlier runs remain readable and are not relabeled. The explicit `--replace-existing` option **deletes and recreates all three tables and all their events**; development resets only, never retained research data. The development deployment still invokes this destructive reset and must not be used for retained collection data.
+- Initialize a **new run ID**, for example `flask --app server init-study-run --run-id screening_v8 --config config/study_test.json --protocol-version dialogue_v8`, and set the service's `STUDY_RUN_ID` to that same fresh ID before collection. The CLI defaults to `dialogue_v8` when the protocol option is omitted. It creates all three run tables and the immutable effective configuration snapshot. Repeating matching configuration is safe; changed configuration/protocol/schema versions and partial initialization are refused without modifying existing data. No existing-run migration is supported. `RAW_TABLE_SCHEMA_VERSION` remains **1**: these changes affect events and timing, not table columns. `dialogue_v4` introduced timeouts/termination; `dialogue_v5` permits hot/cold ratings to overlap the next interviewer question; `dialogue_v6` introduces configurable phases, questions and attention checks; `dialogue_v7` makes final completion independent per role and incrementally persists closed events; `dialogue_v8` immediately archives unpaired travel screen-outs. Protocol labels are not runtime feature flags. Earlier runs remain readable and are not relabeled. The explicit `--replace-existing` option **deletes and recreates all three tables and all their events**; development resets only, never retained research data. The development deployment still invokes this destructive reset and must not be used for retained collection data.
 - Exports are written directly under `/var/lib/study2/exports/`, with a run ID and timestamp in each filename. The live SQLite database is `/var/lib/study2/study2.sqlite`; table names are inside that database file.
+
+### Unpaired travel screen-outs (`dialogue_v8`)
+
+After validating every questionnaire answer, the server records exactly one
+`screened_out` event when fewer than five cities are visited or fewer than five
+are unvisited. Invalid/incomplete questionnaires record no screen-out. The event
+uses the existing schema **1** columns: opaque server `event_id`, stable server
+`participant_id`, server UTC `occurred_at`, and table-default `study_run_id`.
+`room_id`, `room_code`, `dialogue_number`, `turn_number`, `started_at`, `ended_at`
+and `duration_seconds` are null. No room is allocated, and this outcome emits no
+`screening_completed`, sampled `claim_order`, or `study_completed`.
+
+The `event_data` object contains exactly these fields:
+
+| Field | Type / allowed values | Meaning |
+| --- | --- | --- |
+| `reason` | string, `travel_eligibility` | The validated answers do not meet the travel balance requirement. |
+| `screening_version` | string, current server `SCREENING_VERSION` (`english-cities-v1`) | Questionnaire contract used to validate the answers. |
+| `eligible` | boolean, `false` | Explicit ineligible outcome, not a completion or departure status. |
+| `visited_city_count` | integer | Number of canonical city answers with `visited: "yes"`. |
+| `not_visited_city_count` | integer | Number of canonical city answers with `visited: "no"`. |
+| `answers` | object keyed by canonical city ID | Every validated city answer; each value contains exactly `visited` (string, `yes` or `no`) and `familiarity` (integer, 1–7). |
+
+The server closes the current questionnaire page interval at the rejection time
+and immediately commits the event and **all closed buffered participant events**
+atomically to `unfinished_<run_id>`, not `raw_<run_id>`, before acknowledging the
+screen-out redirect. This includes existing verification (with captured
+`prolific_id` where available), study-start, consent and closed page records.
+No visit to the screen-out page is required for this initial archive. Later
+page transitions append newly closed events; the current open page visit remains
+withheld. Retry/double-click/concurrent requests keep the original outcome and
+opaque event ID, skip already committed IDs, allocate no room, and append no
+duplicate screen-out. A failed write returns HTTP **503**, retains the in-memory
+buffer for retry, and does not acknowledge successful archival. Restart before a
+successful commit can still lose buffered data; committed records survive but do
+not restore a live participant session.
+
+Derived participant JSON and CSV from `export-study --unfinished` include this
+unpaired participant even when there is no `room_paired` event. They add:
+
+| Export field | Type | Source / meaning |
+| --- | --- | --- |
+| `screened_out` | nullable boolean | `true` only for an explicit `screened_out` event; never inferred `false`. |
+| `screened_out_at` | nullable UTC ISO 8601 timestamp | The event's server `occurred_at`, with an explicit UTC offset. |
+| `screenout_reason` | nullable string | Event `reason` (`travel_eligibility`). |
+| `screening_visited_city_count` | nullable integer | Event `visited_city_count`; not recomputed from other events. |
+| `screening_not_visited_city_count` | nullable integer | Event `not_visited_city_count`; not recomputed from other events. |
+
+Without an explicit screen-out event, **all five fields remain JSON `null` / CSV
+blank**, including older runs and eligible or completed participants. CSV renders
+an explicit `true` as `True`. Screen-out answers populate the normal per-city
+`screening_<city_id>_visited` and `screening_<city_id>_familiarity` columns. JSON
+`screening` contains the recorded `version`, `submitted_at` (server event time),
+and `answers` array (`city_id`, `visited`, `familiarity`); no `submission_id` or
+`claim_order` is invented. Eligible screening JSON retains its existing submission
+ID and sampled claim order. Without a screening event, `screening` remains null.
+
+For an unpaired screen-out, room ID/code, role, condition and completion time stay
+null; no room object, dialogue CSV row or per-room file is fabricated. A screen-out
+alone leaves `departure_status`, `termination_reason` and
+`departed_participant_id` null: those still derive **only** from explicit
+message-timeout `study_terminated` events, never from travel ineligibility.
+Normal and unfinished exports remain separate; direct table exports retain the
+same columns and carry the new payload in `event_data`.
+
+`prolific_id` still comes only from the participant's existing
+`human_verification_completed` event, including a valid ID captured before
+verification completed; if absent there, it stays null/blank. It is not copied
+into `screened_out`, invented, authenticated, or an assurance of payment. Travel
+answers, familiarity, outcome and any existing Prolific identifier are private
+research data in the existing database/private export paths, not browser cookies,
+partner responses, logs or metadata. No extra external identifier, challenge
+token or secret is recorded. Compensation remains externally administered; these
+records do not guarantee payment or determine compensation eligibility.
+
+Fresh-run metadata records protocol **dialogue_v8** with raw schema **1**, retaining
+the existing immutable configuration, ordered cities, screening version and
+participant-material snapshots. No new metadata field or configuration is needed.
+Pre-v8 runs retain their original labels and data; no historical screen-outs,
+answers, counts, timestamps or Prolific IDs are backfilled.
 
 ### Dialogue inappropriate-content reports (`dialogue_v3`)
 
@@ -389,7 +469,7 @@ rows committed in its atomic batch, returning zero for a duplicate-only retry.
 
 #### New runs only
 
-Start a fresh run ID with `dialogue_v7` for the current protocol. Existing runs are not
+Start a fresh run ID with `dialogue_v8` for the current protocol. Existing runs are not
 migrated: `init-study-run` refuses partial table sets and changed immutable metadata,
 leaving existing data untouched. Older runs remain exportable through the normal
 export commands. New runs create all three tables together.
@@ -445,10 +525,11 @@ Metadata already snapshots the full ordered phase settings, general and per-phas
 feedback switches, attention prompt/pool, question count, candidate cities and
 participant materials, including source/text for
 [app/templates/study_phase.html](app/templates/study_phase.html). Configuration or
-material edits require a **fresh run ID** and current `dialogue_v7` initialization; do not
+material edits require a **fresh run ID** and current `dialogue_v8` initialization; do not
 migrate/relabel an old run or reset retained data. No deployment/reset is part of
-this change. [deploy.sh](deploy.sh) still explicitly names `dialogue_v6`, overriding
-the initializer's `dialogue_v7` default, and uses a destructive development reset.
+this change. [deploy.sh](deploy.sh) still explicitly initializes with `dialogue_v7`, overriding
+the initializer's `dialogue_v8` default, and uses a destructive development reset
+(its reset-description comment still names `dialogue_v6`).
 The Lead must resolve that version mismatch before collection; never use that reset
 for retained data.
 
@@ -718,8 +799,9 @@ open "$HOME/study2-unfinished-tables"
 ```
 
 Expected files: `unfinished_test.csv`, `unfinished_test.json`, `metadata_test.csv`,
-and `metadata_test.json`. The unfinished events include `study_terminated` records
-identifying `left` versus `partner_left` and the termination reason. Metadata is the
+and `metadata_test.json`. Where recorded, unfinished events include `study_terminated`
+records identifying `left` versus `partner_left` and the termination reason, or
+unpaired `screened_out` records under `dialogue_v8`. Metadata is the
 shared run snapshot, not a separate unfinished configuration. Keep these private
 research files outside Git and public web folders.
 
@@ -745,7 +827,7 @@ Use this runbook for routine collection/export operations.
 1. Initialize run tables (once per run ID).
 
 ```sh
-ssh root@157.90.127.76 "cd /var/www/study2 && sudo -u www-data env TURNSTILE_ENABLED=true STUDY_RUN_ID=phases_v7 STUDY_DATABASE_URL=sqlite:////var/lib/study2/study2.sqlite .venv/bin/flask --app server init-study-run --run-id phases_v7 --config config/study_test.json --protocol-version dialogue_v7"
+ssh root@157.90.127.76 "cd /var/www/study2 && sudo -u www-data env TURNSTILE_ENABLED=true STUDY_RUN_ID=screening_v8 STUDY_DATABASE_URL=sqlite:////var/lib/study2/study2.sqlite .venv/bin/flask --app server init-study-run --run-id screening_v8 --config config/study_test.json --protocol-version dialogue_v8"
 ```
 
 2. Verify run tables exist.
@@ -754,10 +836,10 @@ The `init-study-run` command in step 1 reports whether all three run tables were
 or already matched their saved configuration. It refuses to modify partial or mismatched
 run metadata.
 
-`phases_v7` is an example **fresh** ID: choose another unused ID if it already exists
+`screening_v8` is an example **fresh** ID: choose another unused ID if it already exists
 with different metadata. Before collecting, the Lead must separately align the
 service run ID and deployment initializer without invoking a retained-data reset.
-For exports of this run, substitute `phases_v7` for `test` in the earlier commands
+For exports of this run, substitute `screening_v8` for `test` in the earlier commands
 and generated filenames; those earlier examples still target the older test run.
 
 3. Generate and download the latest participant/room export set using the steps in

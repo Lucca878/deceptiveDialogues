@@ -1,6 +1,7 @@
 from copy import deepcopy
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from html.parser import HTMLParser
+import io
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -8,10 +9,11 @@ import unittest
 from unittest.mock import patch
 
 from werkzeug.datastructures import MultiDict
+from sqlalchemy import MetaData, Table, select
 
 import server
 from city_candidates import load_candidate_cities
-from screening_fixtures import assert_initial_phase_acknowledged
+from screening_fixtures import assert_initial_phase_acknowledged, isolate_screening_run
 
 
 EXPECTED_CITIES = (
@@ -72,6 +74,10 @@ class TravelScreeningTests(unittest.TestCase):
         config = patch.dict(server.app.config, TURNSTILE_ENABLED=False, TIMEOUT_SWEEPER_ENABLED=False)
         config.start()
         self.addCleanup(config.stop)
+        self.engine = isolate_screening_run(self)
+        network = patch("server.urlopen", side_effect=AssertionError("Unexpected network call"))
+        self.urlopen = network.start()
+        self.addCleanup(network.stop)
         self.client = server.app.test_client()
         with server.rooms_lock:
             server.rooms.clear()
@@ -773,6 +779,245 @@ class TravelScreeningTests(unittest.TestCase):
         self.assert_redirect(self.client.get("/screened-out-cities"), "/consent")
         self.accept_consent()
         self.assert_redirect(self.client.get("/screened-out-cities"), "/travel-intro")
+
+
+class ScreenoutPersistenceTests(unittest.TestCase):
+    """Exercise production inserts, including the POST before any redirect is followed."""
+
+    answers = TravelScreeningTests.answers
+    begin_screening = TravelScreeningTests.begin_screening
+    accept_consent = TravelScreeningTests.accept_consent
+    assert_redirect = TravelScreeningTests.assert_redirect
+    tearDown = TravelScreeningTests.tearDown
+
+    def setUp(self):
+        TravelScreeningTests.setUp(self)
+        self.now = datetime(2026, 12, 4, 10, tzinfo=timezone.utc)
+        clock = patch("server._utc_timestamp", side_effect=lambda: self.now.isoformat(timespec="milliseconds"))
+        clock.start()
+        self.addCleanup(clock.stop)
+
+    def rows(self, name="unfinished_test"):
+        table = Table(name, MetaData(), autoload_with=self.engine)
+        with self.engine.connect() as connection:
+            return [dict(row) for row in connection.execute(select(table).order_by(table.c.event_id)).mappings()]
+
+    def participant_state(self):
+        with self.client.session_transaction() as browser_session:
+            participant_id = browser_session["participant_id"]
+        return participant_id, server.study_sessions[participant_id]
+
+    def questionnaire(self, prolific_id=None):
+        # Exercise the real verification event while replacing the external service only.
+        with patch.dict(server.app.config, TURNSTILE_ENABLED=True,
+                        TURNSTILE_SITE_KEY="test-public", TURNSTILE_SECRET_KEY="test-private",
+                        TURNSTILE_HOSTNAMES=("localhost",),
+                        FLASK_SECRET_KEY=server.app.config["SECRET_KEY"]):
+            query = {"PROLIFIC_PID": prolific_id} if prolific_id else {}
+            self.assert_redirect(self.client.get("/", query_string=query), "/verify-human")
+            self.assertEqual(self.client.get("/verify-human").status_code, 200)
+            self.now += timedelta(seconds=2)
+            upstream = io.BytesIO(json.dumps({
+                "success": True, "action": "study-entry", "hostname": "localhost",
+            }).encode())
+            with patch("server.urlopen", return_value=upstream):
+                self.assert_redirect(self.client.post("/verify-human", data={
+                    "cf-turnstile-response": "synthetic-response",
+                }), "/")
+        self.assertEqual(self.client.get("/").status_code, 200)
+        self.assertEqual(self.client.get("/consent").status_code, 200)
+        self.begin_screening()
+        self.assertEqual(self.client.get("/travel-intro").status_code, 200)
+        self.now += timedelta(seconds=8)
+        self.assertEqual(self.client.get("/travel-cities").status_code, 200)
+        self.now += timedelta(seconds=20)
+
+    def test_ineligible_boundaries_immediately_archive_exact_private_event_and_closed_history(self):
+        for yes_count in (4, 16):
+            with self.subTest(yes_count=yes_count):
+                self.client = server.app.test_client()
+                self.questionnaire("synthetic-screenout-prolific")
+                participant_id, state = self.participant_state()
+                previous_ids = {event["event_id"] for event in state["raw_events"]}
+                submitted = self.answers(yes_count)
+                for index, (city_id, _, _) in enumerate(EXPECTED_CITIES):
+                    submitted[f"familiarity_{city_id}"] = str(index % 7 + 1)
+                forged = {
+                    "event_id": "client-event", "participant_id": "client-participant",
+                    "screened_out_event_id": "client-marker", "room_id": "client-room",
+                    "room_code": "CLIENT", "claim_order": "forged", "eligible": "true",
+                    "timestamp": "2000-01-01T00:00:00+00:00", "occurred_at": "forged",
+                    "screening_version": "forged", "answers": "forged", "extra": "ignored",
+                    "prolific_id": "client-prolific", "visited_city_count": "10",
+                }
+                # The POST itself must close timing before its first database call.
+                persist = server.persist_unfinished_raw_events
+                batches = []
+
+                def capture(engine, run_id, pending):
+                    batches.append(deepcopy(pending))
+                    return persist(engine, run_id, pending)
+
+                with patch("server.persist_unfinished_raw_events", side_effect=capture):
+                    response = self.client.post("/travel-cities", data={**submitted, **forged})
+                self.assert_redirect(response, "/screened-out-cities")
+                self.assertEqual(len(batches), 1)
+                saved = [row for row in self.rows() if row["participant_id"] == participant_id]
+                event = next(row for row in saved if row["event_type"] == "screened_out")
+                self.assertEqual({row["event_id"] for row in saved}, previous_ids | {event["event_id"]})
+                expected_data = {
+                    "reason": "travel_eligibility", "screening_version": server.SCREENING_VERSION,
+                    "eligible": False, "visited_city_count": yes_count,
+                    "not_visited_city_count": 20 - yes_count,
+                    "answers": {
+                        city_id: {"visited": submitted[f"visited_{city_id}"],
+                                  "familiarity": int(submitted[f"familiarity_{city_id}"])}
+                        for city_id, _, _ in EXPECTED_CITIES
+                    },
+                }
+                self.assertEqual(event["event_data"], expected_data)
+                self.assertEqual(set(event), {
+                    "event_id", "study_run_id", "participant_id", "room_id", "room_code",
+                    "event_type", "dialogue_number", "turn_number", "occurred_at",
+                    "started_at", "ended_at", "duration_seconds", "event_data",
+                })
+                self.assertRegex(event["event_id"], r"^[0-9a-f]{32}$")
+                self.assertEqual(state["screened_out_event_id"], event["event_id"])
+                self.assertEqual(event["study_run_id"], "test")
+                self.assertEqual(event["occurred_at"].replace(tzinfo=timezone.utc), self.now)
+                buffered = next(item for item in batches[0] if item["event_type"] == "screened_out")
+                self.assertEqual(datetime.fromisoformat(buffered["occurred_at"]), self.now)
+                self.assertEqual(datetime.fromisoformat(buffered["occurred_at"]).tzinfo, timezone.utc)
+                questionnaire = next(item for item in batches[0]
+                                     if item["event_data"].get("page_name") == "travel-cities")
+                self.assertEqual(questionnaire["ended_at"], buffered["occurred_at"])
+                self.assertEqual(questionnaire["duration_seconds"], 20.0)
+                self.assertIsNone(state["open_page_visit"])
+                self.assertEqual(state["unfinished_saved_event_ids"], {row["event_id"] for row in saved})
+                for row in saved:
+                    for field in ("room_id", "room_code", "dialogue_number", "turn_number"):
+                        self.assertIsNone(row[field])
+                    self.assertNotIn("claim_order", row["event_data"])
+                    if row["started_at"] is not None:
+                        self.assertIsNotNone(row["ended_at"])
+                self.assertFalse({"screening_completed", "study_completed", "room_paired", "study_terminated"}
+                                 & {row["event_type"] for row in saved})
+                verification = next(row for row in saved if row["event_type"] == "human_verification_completed")
+                self.assertEqual(verification["event_data"]["prolific_id"], "synthetic-screenout-prolific")
+                self.assertEqual(self.rows("raw_test"), [])
+                self.assertEqual(server.rooms, {})
+                self.assertEqual(server.screening_submissions, {})
+                with self.client.session_transaction() as browser_session:
+                    self.assertIs(browser_session["travel_screened_out"], True)
+                    for key in ("screened_out_event_id", "answers", "prolific_id", "screening_submission_id",
+                                "travel_screening_complete", "room_code", "claim_order"):
+                        self.assertNotIn(key, browser_session)
+
+    def test_repeated_refresh_posts_and_stale_cookie_keep_original_outcome_and_append_only_intervals(self):
+        self.questionnaire()
+        self.assert_redirect(self.client.post("/travel-cities", data=self.answers(4)), "/screened-out-cities")
+        participant_id, state = self.participant_state()
+        original = self.rows()
+        event_id = state["screened_out_event_id"]
+        for _ in range(2):
+            for method, path in (("GET", "/screened-out-cities"), ("GET", "/travel-intro"),
+                                 ("POST", "/travel-intro"), ("GET", "/travel-cities"),
+                                 ("POST", "/travel-cities")):
+                self.now += timedelta(seconds=3)
+                response = self.client.open(path, method=method, data=self.answers(15))
+                self.assertEqual(response.status_code, 200 if path == "/screened-out-cities" else 302)
+                rows = self.rows()
+                by_id = {row["event_id"]: row for row in rows}
+                self.assertEqual([by_id[row["event_id"]] for row in original], original)
+                self.assertNotIn(state["open_page_visit"]["event_id"], by_id)
+                self.assertTrue(all(row["ended_at"] is not None for row in rows if row["started_at"] is not None))
+        with self.client.session_transaction() as browser_session:
+            browser_session.pop("travel_screened_out")
+        self.assert_redirect(self.client.post("/travel-cities", data=self.answers(5)), "/screened-out-cities")
+        self.assertEqual(state["screened_out_event_id"], event_id)
+        self.assertEqual(len([row for row in self.rows() if row["event_type"] == "screened_out"]), 1)
+        self.assertEqual(server.screening_submissions, {})
+        self.assertEqual(self.participant_state()[0], participant_id)
+
+    def test_database_failure_retains_closed_buffer_and_each_travel_route_retries_without_duplicates(self):
+        for method, path in (("GET", "/travel-intro"), ("POST", "/travel-intro"),
+                             ("GET", "/travel-cities"), ("POST", "/travel-cities"),
+                             ("GET", "/screened-out-cities")):
+            with self.subTest(method=method, path=path):
+                self.client = server.app.test_client()
+                self.questionnaire()
+                participant_id, state = self.participant_state()
+                # A non-page interval must also stay mutable, not just open_page_visit.
+                open_interval = server._new_raw_event("synthetic_open_interval", {},
+                                                     participant_id=participant_id, started_at=self.now.isoformat())
+                state["raw_events"].append(open_interval)
+                with patch("server.persist_unfinished_raw_events", side_effect=RuntimeError("PRIVATE DB DETAILS")):
+                    response = self.client.post("/travel-cities", data=self.answers(16))
+                    self.assertEqual(response.status_code, 503)
+                    self.assertNotIn(b"PRIVATE DB DETAILS", response.data)
+                    retained = deepcopy(state["raw_events"])
+                    event_id = state["screened_out_event_id"]
+                    self.assertEqual(state["unfinished_saved_event_ids"], set())
+                    self.assertFalse(any(row["participant_id"] == participant_id for row in self.rows()))
+                    self.assertEqual(self.client.open(path, method=method, data=self.answers(5)).status_code, 503)
+                    self.assertEqual(state["raw_events"], retained)
+                self.assertEqual(self.client.open(path, method=method, data=self.answers(5)).status_code,
+                                 200 if path == "/screened-out-cities" else 302)
+                saved = [row for row in self.rows() if row["participant_id"] == participant_id]
+                self.assertEqual({row["event_id"] for row in saved},
+                                 {event["event_id"] for event in retained} - {open_interval["event_id"]})
+                self.assertEqual(state["screened_out_event_id"], event_id)
+                snapshot = {row["event_id"]: row for row in saved}
+                self.assertEqual(self.client.open(path, method=method, data=self.answers(4)).status_code,
+                                 200 if path == "/screened-out-cities" else 302)
+                by_id = {row["event_id"]: row for row in self.rows()}
+                self.assertEqual({key: by_id[key] for key in snapshot}, snapshot)
+                self.assertEqual(len([row for row in self.rows() if row["event_id"] == event_id]), 1)
+                self.assertEqual(self.rows("raw_test"), [])
+
+    def test_after_request_failed_closed_screenout_interval_is_retried_but_current_page_stays_open(self):
+        self.questionnaire()
+        self.client.post("/travel-cities", data=self.answers(4))
+        self.assertEqual(self.client.get("/screened-out-cities").status_code, 200)
+        _, state = self.participant_state()
+        first_page_id = state["open_page_visit"]["event_id"]
+        before = self.rows()
+        self.now += timedelta(seconds=7)
+        with patch("server.persist_unfinished_raw_events", side_effect=RuntimeError("synthetic failure")):
+            self.assertEqual(self.client.get("/screened-out-cities").status_code, 503)
+        self.assertEqual(self.rows(), before)
+        self.now += timedelta(seconds=5)
+        self.assertEqual(self.client.get("/screened-out-cities").status_code, 200)
+        by_id = {row["event_id"]: row for row in self.rows()}
+        self.assertEqual(by_id[first_page_id]["duration_seconds"], 7.0)
+        self.assertNotIn(state["open_page_visit"]["event_id"], by_id)
+        self.assertTrue(all(row["ended_at"] is not None for row in by_id.values() if row["started_at"] is not None))
+
+    def test_invalid_forms_and_eligible_boundaries_never_persist_unfinished_screenout(self):
+        for kind in ("missing", "invalid", "duplicate", "eligible-five", "eligible-fifteen"):
+            with self.subTest(kind=kind):
+                self.client = server.app.test_client()
+                self.begin_screening()
+                yes_count = {"eligible-five": 5, "eligible-fifteen": 15, "invalid": 16}.get(kind, 4)
+                data = MultiDict(self.answers(yes_count))
+                if kind == "missing":
+                    del data["visited_westminster"]
+                elif kind == "invalid":
+                    data["familiarity_westminster"] = "8"
+                elif kind == "duplicate":
+                    data.add("visited_westminster", "yes")
+                with patch("server.persist_unfinished_raw_events", wraps=server.persist_unfinished_raw_events) as persist:
+                    response = self.client.post("/travel-cities", data=data)
+                    persist.assert_not_called()
+                eligible = kind.startswith("eligible")
+                self.assertEqual(response.status_code, 302 if eligible else 400)
+                if eligible:
+                    self.assertEqual(response.location, "/instructions")
+                _, state = self.participant_state()
+                self.assertNotIn("screened_out_event_id", state)
+                self.assertEqual(sum(event["event_type"] == "screening_completed" for event in state["raw_events"]), int(eligible))
+                self.assertEqual(self.rows(), [])
+                self.assertEqual(self.rows("raw_test"), [])
 
 
 if __name__ == "__main__":

@@ -12,7 +12,7 @@ from urllib.parse import parse_qs
 from werkzeug.datastructures import MultiDict
 
 import server
-from screening_fixtures import assert_initial_phase_acknowledged, retain_eligible_submission
+from screening_fixtures import assert_initial_phase_acknowledged, isolate_screening_run, retain_eligible_submission
 
 
 class HumanVerificationTests(unittest.TestCase):
@@ -243,8 +243,19 @@ class HumanVerificationTests(unittest.TestCase):
         self.assertEqual(self.urlopen.call_count, 2)
 
     def test_verification_and_start_preserve_screenout(self):
+        isolate_screening_run(self)
+        self.upstream()
+        self.submit()
+        self.client.post("/consent", data={"decision": "accept"})
+        self.client.post("/travel-intro")
+        answers = {
+            key: value
+            for city_id, _, _ in server.CANDIDATE_CITIES
+            for key, value in ((f"visited_{city_id}", "no"), (f"familiarity_{city_id}", "4"))
+        }
+        self.assertEqual(self.client.post("/travel-cities", data=answers).location, "/screened-out-cities")
         with self.client.session_transaction() as browser_session:
-            browser_session.update(consent_accepted=True, travel_screened_out=True)
+            browser_session.pop("human_verified")
         self.upstream()
         self.submit()
         self.client.get("/start")

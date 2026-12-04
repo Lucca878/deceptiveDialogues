@@ -173,7 +173,7 @@ class RunTableInitializationTests(unittest.TestCase):
         with self.engine.connect() as connection:
             saved = connection.execute(select(metadata)).mappings().one()
         saved_configuration = saved["configuration"]
-        self.assertEqual(saved["protocol_version"], "dialogue_v7")
+        self.assertEqual(saved["protocol_version"], "dialogue_v8")
         self.assertEqual(saved["schema_version"], 1)
         self.assertEqual(saved_configuration["candidate_cities"], expected_cities)
         self.assertEqual(saved_configuration["condition_allocation"], loaded["condition_allocation"])
@@ -469,7 +469,7 @@ class RunTableInitializationTests(unittest.TestCase):
         _, _, metadata = _run_tables("test")
         with self.engine.connect() as connection:
             saved = connection.execute(select(metadata)).mappings().one()
-        self.assertEqual(saved["protocol_version"], "dialogue_v7")
+        self.assertEqual(saved["protocol_version"], "dialogue_v8")
         self.assertEqual(saved["schema_version"], 1)
 
 

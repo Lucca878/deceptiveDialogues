@@ -2,8 +2,28 @@
 
 from datetime import datetime, timezone
 from secrets import token_hex
+from unittest.mock import patch
+
+from sqlalchemy import create_engine
 
 import server
+from app.database import db
+from app.run_tables import STUDY_PROTOCOL_VERSION, initialize_study_run
+
+
+def isolate_screening_run(test):
+    """Route real screen-out writes to initialized, disposable in-memory tables."""
+    engine = create_engine("sqlite:///:memory:")
+    test.addCleanup(engine.dispose)
+    initialize_study_run(engine, "test", {}, STUDY_PROTOCOL_VERSION)
+    with server.app.app_context():
+        engines = patch.dict(db.engines, {None: engine})
+        engines.start()
+    test.addCleanup(engines.stop)
+    config = patch.dict(server.app.config, STUDY_RUN_ID="test")
+    config.start()
+    test.addCleanup(config.stop)
+    return engine
 
 
 def assert_initial_phase_acknowledged(test, clients, code="ROOM01"):
