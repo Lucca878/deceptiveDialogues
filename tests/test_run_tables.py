@@ -147,7 +147,11 @@ class RunTableInitializationTests(unittest.TestCase):
         self.assertEqual(loaded["candidate_cities_source"], CANDIDATE_CITIES_SOURCE)
         self.assertEqual(loaded["candidate_cities"], expected_cities)
         materials = loaded["participant_materials"]
-        self.assertEqual(set(materials), {"consent", "information_letter", "general_instructions", "debriefing", "unfinished_study_ended", "study_phase"})
+        self.assertEqual(set(materials), {"consent", "information_letter", "general_instructions", "debriefing", "unfinished_study_ended", "study_phase", "entry_verification"})
+        self.assertEqual(materials["entry_verification"], {
+            "source": "app/templates/verify_human.html",
+            "text": Path("app/templates/verify_human.html").read_text(encoding="utf-8").strip(),
+        })
         self.assertEqual(materials["information_letter"], {
             "source": "app/templates/participant_materials/information_letter.html",
             "text": Path("app/templates/participant_materials/information_letter.html").read_text(encoding="utf-8"),
@@ -173,7 +177,7 @@ class RunTableInitializationTests(unittest.TestCase):
         with self.engine.connect() as connection:
             saved = connection.execute(select(metadata)).mappings().one()
         saved_configuration = saved["configuration"]
-        self.assertEqual(saved["protocol_version"], "dialogue_v8")
+        self.assertEqual(saved["protocol_version"], "dialogue_v9")
         self.assertEqual(saved["schema_version"], 1)
         self.assertEqual(saved_configuration["candidate_cities"], expected_cities)
         self.assertEqual(saved_configuration["condition_allocation"], loaded["condition_allocation"])
@@ -182,6 +186,7 @@ class RunTableInitializationTests(unittest.TestCase):
         self.assertEqual(loaded["attention_check"]["prompt"], "Which city was the last conversation about?")
         self.assertEqual(saved_configuration["participant_materials"]["study_phase"], materials["study_phase"])
         self.assertEqual(saved_configuration["participant_materials"]["information_letter"], materials["information_letter"])
+        self.assertEqual(saved_configuration["participant_materials"]["entry_verification"], materials["entry_verification"])
         self.assertEqual([phase["dialogue_count"] for phase in loaded["phases"]], [2, 6, 2])
         self.assertEqual([phase["feedback"] for phase in loaded["phases"]], [
             {"feedback": False, "control": False},
@@ -245,6 +250,56 @@ class RunTableInitializationTests(unittest.TestCase):
         with self.engine.connect() as connection:
             saved = connection.execute(select(metadata)).mappings().one()
         self.assertEqual(saved["configuration"]["participant_materials"]["information_letter"], expected)
+
+    def test_entry_verification_override_is_snapshotted_and_immutable(self):
+        value = json.loads(Path("config/study_test.json").read_text())
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "entry.html"
+            source.write_text("\n<p>Alternate entry check — continue regardless.</p>\n", encoding="utf-8")
+            value["participant_materials"]["entry_verification"] = str(source)
+            loaded = self.load_configuration(value)
+        expected = {"source": str(source), "text": "<p>Alternate entry check — continue regardless.</p>"}
+        self.assertEqual(loaded["participant_materials"]["entry_verification"], expected)
+        initialize_study_run(self.engine, "test", loaded, STUDY_PROTOCOL_VERSION)
+        _, _, metadata = _run_tables("test")
+        with self.engine.connect() as connection:
+            saved = connection.execute(select(metadata)).mappings().one()
+        self.assertEqual(saved["configuration"]["participant_materials"]["entry_verification"], expected)
+        changed = deepcopy(loaded)
+        changed["participant_materials"]["entry_verification"]["text"] += " Changed."
+        with self.assertRaisesRegex(ValueError, "different immutable metadata"):
+            initialize_study_run(self.engine, "test", changed, STUDY_PROTOCOL_VERSION)
+
+    def test_entry_verification_override_rejects_invalid_paths_and_unreadable_or_empty_sources(self):
+        original = json.loads(Path("config/study_test.json").read_text())
+        for invalid in (None, True, 42, [], {}, "", " \n\t"):
+            with self.subTest(path=invalid):
+                value = deepcopy(original)
+                value["participant_materials"]["entry_verification"] = invalid
+                with self.assertRaisesRegex(click.ClickException, r"participant_materials\.entry_verification must be a file path"):
+                    self.load_configuration(value)
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "entry.html"
+            value = deepcopy(original)
+            value["participant_materials"]["entry_verification"] = str(source)
+            with self.assertRaisesRegex(click.ClickException, "Could not read participant material entry_verification"):
+                self.load_configuration(value)
+            for content in (b"", b" \n\t", b"\xff"):
+                with self.subTest(content=content):
+                    source.write_bytes(content)
+                    with self.assertRaisesRegex(click.ClickException, "entry_verification"):
+                        self.load_configuration(value)
+            source.write_text("<p>Entry</p>")
+            original_read = Path.read_text
+
+            def read(path, *args, **kwargs):
+                if path == source:
+                    raise PermissionError("Unreadable material")
+                return original_read(path, *args, **kwargs)
+
+            with patch.object(Path, "read_text", new=read):
+                with self.assertRaisesRegex(click.ClickException, "Could not read participant material entry_verification"):
+                    self.load_configuration(value)
 
     def test_information_letter_path_is_required_and_must_be_a_nonempty_string(self):
         original = json.loads(Path("config/study_test.json").read_text())
@@ -469,7 +524,7 @@ class RunTableInitializationTests(unittest.TestCase):
         _, _, metadata = _run_tables("test")
         with self.engine.connect() as connection:
             saved = connection.execute(select(metadata)).mappings().one()
-        self.assertEqual(saved["protocol_version"], "dialogue_v8")
+        self.assertEqual(saved["protocol_version"], "dialogue_v9")
         self.assertEqual(saved["schema_version"], 1)
 
 

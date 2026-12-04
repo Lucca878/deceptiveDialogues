@@ -29,7 +29,7 @@ from city_candidates import CANDIDATE_CITIES, CANDIDATE_CITIES_SOURCE
 
 RUN_ID_PATTERN = re.compile(r"^[a-z][a-z0-9_]{0,31}$")
 RAW_TABLE_SCHEMA_VERSION = 1
-STUDY_PROTOCOL_VERSION = "dialogue_v8"
+STUDY_PROTOCOL_VERSION = "dialogue_v9"
 
 
 def _table_names(run_id: str) -> tuple[str, str]:
@@ -385,7 +385,8 @@ def load_study_configuration(path: Path) -> dict[str, Any]:
         # Snapshot the rendered exit source without changing the existing role instruction sources.
         material_paths.setdefault("unfinished_study_ended", "app/templates/unfinished_study_ended.html")
         material_paths.setdefault("study_phase", "app/templates/study_phase.html")
-        for material_name in ("consent", "information_letter", "general_instructions", "debriefing", "unfinished_study_ended", "study_phase"):
+        material_paths.setdefault("entry_verification", "app/templates/verify_human.html")
+        for material_name in ("consent", "information_letter", "general_instructions", "debriefing", "unfinished_study_ended", "study_phase", "entry_verification"):
             material_path = material_paths.get(material_name)
             if not isinstance(material_path, str) or not material_path.strip():
                 raise click.ClickException(f"participant_materials.{material_name} must be a file path.")

@@ -18,6 +18,7 @@ from city_candidates import CANDIDATE_CITIES
 
 PARTICIPANT_COLUMNS = (
     "participant_id", "prolific_id", "study_run_id", "study_started_at", "study_completed_at",
+    "entry_verification_outcome", "entry_verified", "entry_verification_at",
     "verification_duration_seconds", "landing_duration_seconds", "consent_duration_seconds",
     "screening_duration_seconds", "instructions_duration_seconds", "room_duration_seconds",
     "role_instructions_seconds", "dialogue_duration_seconds", "feedback_duration_seconds",
@@ -91,7 +92,7 @@ def _timestamp(value: Any) -> str | None:
 
 
 def _utc_timestamp(value: Any) -> str | None:
-    """Keep screen-out times explicitly UTC, including SQLite's naive UTC values."""
+    """Keep event times explicitly UTC, including SQLite's naive UTC values."""
     if value is None:
         return None
     timestamp = datetime.fromisoformat(value) if isinstance(value, str) else value
@@ -211,7 +212,7 @@ def _page_visits(events: list[dict[str, Any]], participant_id: str) -> list[dict
                 "room_id": event.get("room_id"),
             })
 
-    # Each successful verification event snapshots all visits so far; earlier snapshots overlap.
+    # Each recorded entry outcome snapshots all visits so far; earlier snapshots overlap.
     latest_verification = next((
         event for event in reversed(events)
         if event.get("participant_id") == participant_id
@@ -348,6 +349,10 @@ def _participant_records(events: list[dict[str, Any]], run_id: str) -> list[dict
             "study_run_id": run_id,
             "study_started_at": _timestamp(study_start.get("occurred_at")) if study_start else None,
             "study_completed_at": _timestamp(study_completion.get("ended_at") or study_completion.get("occurred_at")) if study_completion else None,
+            # Preserve explicit false/null values; legacy success does not imply a new outcome.
+            "entry_verification_outcome": verification["event_data"].get("outcome") if verification else None,
+            "entry_verified": verification["event_data"].get("verified") if verification else None,
+            "entry_verification_at": _utc_timestamp(verification.get("occurred_at")) if verification else None,
             **durations,
             "consent_accepted": consent["event_data"].get("decision") == "accept" if consent else None,
             "room_id": pairing.get("room_id") if pairing else None,

@@ -212,6 +212,8 @@ def _ensure_participant_id(started=False):
         # Older in-process state created before event buffering gets the new collection fields safely.
         state.setdefault("raw_events", [])
         state.setdefault("page_visits", [])
+        # Admission after a failed check must never be reported as a trusted pass, including after reconfiguration.
+        state["entry_verified"] = _human_verified()
         # A session cookie may outlive process memory; restore only its opaque ID and start timestamp.
         if state.get("study_started_at") is None:
             state["study_started_at"] = session.get("study_started_at")
@@ -348,6 +350,14 @@ def _human_verified():
     )
 
 
+def _human_verification_recorded():
+    # A recorded outcome permits entry; legacy, correctly fingerprinted passes remain valid.
+    return _human_verified() or (
+        session.get("human_verification_completed") is True
+        and session.get("human_verification_config") == _human_verification_fingerprint()
+    )
+
+
 def _verification_unavailable(): # Returns a response indicating that human verification is temporarily unavailable.
     message = "Entry verification is temporarily unavailable. Please try again later."
     if request.path.startswith("/api/"):
@@ -367,7 +377,7 @@ def require_human_verification(): # Redirects to human verification if not alrea
         return None
     if not _human_verification_configured(): # Returns an error page if human verification is not properly configured.
         return _verification_unavailable()
-    if _human_verified(): # Skip human verification if already verified.
+    if _human_verification_recorded(): # Any recorded outcome permits entry, not only a trusted pass.
         return None
     if request.path.startswith("/api/"): # Return a JSON error for API requests if human verification is not completed.
         return jsonify(
@@ -423,18 +433,54 @@ def verify_human(): # Handles the human verification logic for GET and POST requ
         return redirect(url_for("landing"))
     if not _human_verification_configured(): # Return error page if human verification is not properly configured.
         return _verification_unavailable()
-    if _human_verified(): # Redirect to landing page if already verified.
+    if _human_verification_recorded(): # Repeated visits must not evaluate or record another outcome.
         return redirect(url_for("landing"))
 
-    error = None # Initialize error message for display if verification fails.
-    status_code = 200
+    participant_id = _ensure_participant_id()
+    with rooms_lock:
+        # Serialize this participant's submissions without blocking unrelated rooms during provider I/O.
+        verification_lock = study_sessions[participant_id].setdefault("verification_lock", Lock())
+    with verification_lock:
+        return _record_human_verification(participant_id)
+
+
+def _record_human_verification(participant_id):
+    """Evaluate and record entry once while holding this participant's verification lock."""
+    fingerprint = _human_verification_fingerprint()
+    # Scope the milestone and timing to this configuration so reconfiguration requires a new entry.
+    marker = "human_verification_completed_" + fingerprint
+    with rooms_lock:
+        participant_state = study_sessions[participant_id]
+        if participant_state.get("verification_config") != fingerprint:
+            participant_state["verification_config"] = fingerprint
+            participant_state["verification_visit_start"] = len(participant_state["page_visits"])
+        recorded_event = _find_buffered_event(
+            participant_state["raw_events"], participant_state.get(marker),
+        )
+    if recorded_event is not None:
+        # A stale cookie retry reuses the server's milestone rather than contacting the provider again.
+        session["human_verified"] = recorded_event["event_data"]["verified"] is True
+        session["human_verification_completed"] = True
+        session["human_verification_config"] = fingerprint
+        _update_study_session(participant_id, entry_verified=session["human_verified"])
+        return redirect(url_for("landing"))
+
     if request.method == "POST": # Handle form submission for human verification.
+        submitted_at = _utc_timestamp()
+        with rooms_lock:
+            participant_state = study_sessions[participant_id]
+            # A direct POST still needs a server-observed interval, never a client timestamp.
+            has_verification_visit = any(
+                visit["page_name"] == "verification"
+                for visit in participant_state["page_visits"][participant_state["verification_visit_start"]:]
+            )
+        if not has_verification_visit:
+            _record_page_visit(participant_id, "verification", submitted_at)
         tokens = request.form.getlist("cf-turnstile-response") # Retrieve Turnstile response token from form.
         token = tokens[0] if len(tokens) == 1 else ""
-        if not token.strip() or len(token) > 2048: # Validate token presence and length.
-            error = "Please complete the verification below and try again."
-            status_code = 400
-        else: # Proceed with server-side verification of the Turnstile token.
+        outcome = "not_completed"
+        verified = None
+        if isinstance(token, str) and token.strip() and len(token) <= 2048:
             verification_request = Request(
                 "https://challenges.cloudflare.com/turnstile/v0/siteverify",
                 data=urlencode({
@@ -461,53 +507,50 @@ def verify_human(): # Handles the human verification logic for GET and POST requ
                     and result.get("action") == TURNSTILE_ACTION
                     and result.get("hostname") in app.config["TURNSTILE_HOSTNAMES"]
                 ): # Check if verification succeeded and the action and hostname are valid.
-                    # Capture the server-observed verification interval before starting the first raw study event.
-                    participant_id = _ensure_participant_id()
-                    verified_at = _utc_timestamp()
-                    session["human_verified"] = True # Mark the session as human-verified.
-                    session["human_verification_config"] = _human_verification_fingerprint() # Store the human verification fingerprint in the session.
-                    # Close verification timing at the successful challenge; that interval lives on this first event.
-                    _close_open_page_visit(participant_id, verified_at)
-                    with rooms_lock:
-                        participant_state = study_sessions[participant_id]
-                        verification_visits = [
-                            {
-                                "started_at": visit["entered_at"],
-                                "ended_at": visit["exited_at"],
-                                "duration_seconds": visit["duration_seconds"],
-                            }
-                            for visit in participant_state.get("page_visits", [])
-                            if visit["page_name"] == "verification"
-                        ]
-                        prolific_id = participant_state.get("prolific_id")
-                    verification_started_at = verification_visits[0]["started_at"] if verification_visits else None
-                    verification_duration = sum(
-                        visit["duration_seconds"] or 0.0 for visit in verification_visits
-                    ) if verification_visits else None
-                    _buffer_participant_event(
-                        participant_id,
-                        "human_verification_completed",
-                        {
-                            "verified": True,
-                            "prolific_id": prolific_id,
-                            "verification_page_visits": verification_visits,
-                        },
-                        occurred_at=verified_at,
-                        started_at=verification_started_at,
-                        ended_at=verified_at,
-                        duration_seconds=verification_duration,
-                    )
-                    _update_study_session(participant_id, entry_verified=True)
-                    return redirect(url_for("landing")) # Redirect to the landing page after successful verification.
-                error = "Verification was not successful. Please complete a new check and try again." # Set error message for failed verification.
-                status_code = 400 # Set HTTP status code for failed verification.
+                    outcome, verified = "passed", True
+                else:
+                    outcome, verified = "failed", False
             except (URLError, OSError, HTTPException, ValueError, RecursionError):
                 # Do not log exceptions: upstream messages can contain submitted secrets.
-                error = "Verification could not be completed. Please try the check again."
-                status_code = 503
+                outcome, verified = "unavailable", None
+
+        completed_at = _utc_timestamp()
+        # Close timing for every participant outcome before granting study admission.
+        _close_open_page_visit(participant_id, completed_at)
+        with rooms_lock:
+            participant_state = study_sessions[participant_id]
+            verification_visits = [
+                {
+                    "started_at": visit["entered_at"],
+                    "ended_at": visit["exited_at"],
+                    "duration_seconds": visit["duration_seconds"],
+                }
+                for visit in participant_state["page_visits"][participant_state["verification_visit_start"]:]
+                if visit["page_name"] == "verification"
+            ]
+            prolific_id = participant_state.get("prolific_id")
+        event = _buffer_participant_event_once(
+            participant_id, marker, "human_verification_completed",
+            {
+                "verified": verified,
+                "outcome": outcome,
+                "prolific_id": prolific_id,
+                "verification_page_visits": verification_visits,
+            },
+            occurred_at=completed_at,
+            started_at=verification_visits[0]["started_at"],
+            ended_at=completed_at,
+            duration_seconds=sum(visit["duration_seconds"] or 0.0 for visit in verification_visits),
+        )
+        # Use the retained milestone's result even if another request recorded it first.
+        session["human_verified"] = event["event_data"]["verified"] is True
+        session["human_verification_completed"] = True
+        session["human_verification_config"] = fingerprint
+        _update_study_session(participant_id, entry_verified=session["human_verified"])
+        return redirect(url_for("landing"))
     return render_template(
-        "verify_human.html", error=error, site_key=app.config["TURNSTILE_SITE_KEY"],
-    ), status_code # Return the verification page with the appropriate status code.
+        "verify_human.html", error=None, site_key=app.config["TURNSTILE_SITE_KEY"],
+    )
 
 
 def consent_required(view):

@@ -807,7 +807,7 @@ class ScreenoutPersistenceTests(unittest.TestCase):
             participant_id = browser_session["participant_id"]
         return participant_id, server.study_sessions[participant_id]
 
-    def questionnaire(self, prolific_id=None):
+    def questionnaire(self, prolific_id=None, verification_success=True):
         # Exercise the real verification event while replacing the external service only.
         with patch.dict(server.app.config, TURNSTILE_ENABLED=True,
                         TURNSTILE_SITE_KEY="test-public", TURNSTILE_SECRET_KEY="test-private",
@@ -818,7 +818,7 @@ class ScreenoutPersistenceTests(unittest.TestCase):
             self.assertEqual(self.client.get("/verify-human").status_code, 200)
             self.now += timedelta(seconds=2)
             upstream = io.BytesIO(json.dumps({
-                "success": True, "action": "study-entry", "hostname": "localhost",
+                "success": verification_success, "action": "study-entry", "hostname": "localhost",
             }).encode())
             with patch("server.urlopen", return_value=upstream):
                 self.assert_redirect(self.client.post("/verify-human", data={
@@ -831,6 +831,23 @@ class ScreenoutPersistenceTests(unittest.TestCase):
         self.now += timedelta(seconds=8)
         self.assertEqual(self.client.get("/travel-cities").status_code, 200)
         self.now += timedelta(seconds=20)
+
+    def test_failed_entry_check_continues_to_screening_and_archives_outcome_with_prolific_id(self):
+        self.questionnaire("synthetic-failed-entry-prolific", verification_success=False)
+        self.assert_redirect(self.client.post("/travel-cities", data=self.answers(4)), "/screened-out-cities")
+        participant_id, state = self.participant_state()
+        events = [row for row in self.rows() if row["participant_id"] == participant_id]
+        verification = next(row for row in events if row["event_type"] == "human_verification_completed")
+        self.assertEqual(verification["event_data"]["outcome"], "failed")
+        self.assertIs(verification["event_data"]["verified"], False)
+        self.assertEqual(verification["event_data"]["prolific_id"], "synthetic-failed-entry-prolific")
+        self.assertEqual(verification["duration_seconds"], 2.0)
+        self.assertIs(state["entry_verified"], False)
+        self.assertEqual(sum(row["event_type"] == "screened_out" for row in events), 1)
+        self.assertEqual(self.rows("raw_test"), [])
+        with self.client.session_transaction() as browser_session:
+            self.assertNotIn("prolific_id", browser_session)
+            self.assertIs(browser_session["human_verified"], False)
 
     def test_ineligible_boundaries_immediately_archive_exact_private_event_and_closed_history(self):
         for yes_count in (4, 16):
@@ -904,6 +921,8 @@ class ScreenoutPersistenceTests(unittest.TestCase):
                                  & {row["event_type"] for row in saved})
                 verification = next(row for row in saved if row["event_type"] == "human_verification_completed")
                 self.assertEqual(verification["event_data"]["prolific_id"], "synthetic-screenout-prolific")
+                self.assertEqual(verification["event_data"]["outcome"], "passed")
+                self.assertIs(verification["event_data"]["verified"], True)
                 self.assertEqual(self.rows("raw_test"), [])
                 self.assertEqual(server.rooms, {})
                 self.assertEqual(server.screening_submissions, {})

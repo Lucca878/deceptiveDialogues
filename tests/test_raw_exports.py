@@ -71,9 +71,10 @@ class RawEventExportTests(unittest.TestCase):
                 occurred_at="2026-01-01T10:00:01.000+00:00",
                 started_at="2026-01-01T10:00:00.000+00:00",
                 ended_at="2026-01-01T10:00:01.000+00:00", duration_seconds=1.0,
-                # Match the nested interval shape recorded by successful verification.
+                # Keep one legacy pass to protect nullable outcome compatibility.
                 event_data={
                     "verified": True,
+                    **({"outcome": "passed"} if index == 0 else {}),
                     "prolific_id": f"prolific-{index}",
                     "verification_page_visits": ([{
                         "started_at": "2026-01-01T10:00:00.000+00:00",
@@ -159,6 +160,11 @@ class RawEventExportTests(unittest.TestCase):
         self.assertEqual(interviewer_row["room_id"], "opaque-room-id")
         self.assertEqual(interviewer_row["condition"], "feedback")
         self.assertEqual(interviewee_row["condition"], "feedback")
+        self.assertEqual(interviewer_row["entry_verification_outcome"], "passed")
+        self.assertEqual(interviewee_row["entry_verification_outcome"], "")
+        for row in (interviewer_row, interviewee_row):
+            self.assertEqual(row["entry_verified"], "True")
+            self.assertEqual(row["entry_verification_at"], "2026-01-01T10:00:01+00:00")
         self.assertEqual(interviewer_row["verification_duration_seconds"], "1.0")
         self.assertEqual(interviewer_row["screening_liverpool_visited"], "yes")
         self.assertEqual(interviewer_row["screening_liverpool_familiarity"], "4")
@@ -198,6 +204,10 @@ class RawEventExportTests(unittest.TestCase):
             if item["participant_id"] == "participant-interviewer"
         )
         for participant in complete_json["participants"]:
+            self.assertIs(participant["entry_verified"], True)
+            self.assertEqual(participant["entry_verification_at"], "2026-01-01T10:00:01+00:00")
+            self.assertEqual(participant["entry_verification_outcome"],
+                             "passed" if participant["participant_id"] == "participant-interviewer" else None)
             for field in screenout_fields:
                 self.assertIsNone(participant[field])
         self.assertEqual(interviewer_json["page_visits"][0], {
@@ -429,6 +439,46 @@ class RawEventExportTests(unittest.TestCase):
         )
         self.assertEqual(participant["verification_duration_seconds"], 3.0)
 
+    def test_all_entry_outcomes_and_missing_legacy_values_round_trip_in_both_stores(self):
+        events = []
+        expected = {}
+        for label, outcome, verified in (("pass", "passed", True), ("fail", "failed", False),
+                                          ("blank", "not_completed", None), ("provider", "unavailable", None),
+                                          ("legacy-pass", None, True), ("legacy-empty", None, None),
+                                          ("disabled", None, None)):
+            participant_id = f"entry-{label}"
+            expected[participant_id] = (outcome, verified, None if label == "disabled" else "2026-01-01T10:00:01+00:00")
+            events.append({"event_id": f"entry-start-{label}", "event_type": "study_started",
+                           "participant_id": participant_id, "occurred_at": "2026-01-01T10:00:02+00:00", "event_data": {}})
+            if label != "disabled":
+                data = {} if label == "legacy-empty" else {"verified": verified}
+                if outcome is not None:
+                    data["outcome"] = outcome
+                events.append({"event_id": f"entry-outcome-{label}", "event_type": "human_verification_completed",
+                               "participant_id": participant_id, "occurred_at": "2026-01-01T10:00:01+00:00",
+                               "event_data": data})
+        with self.engine.begin() as connection:
+            insert_raw_events(connection, "test", events)
+        persist_unfinished_raw_events(self.engine, "test", events)
+        for unfinished in (False, True):
+            with self.subTest(unfinished=unfinished), tempfile.TemporaryDirectory() as directory, server.app.app_context():
+                output = Path(directory)
+                export_raw_study(output, "test", self.engine, unfinished=unfinished)
+                prefix = "unfinished_" if unfinished else ""
+                complete = json.loads(next(output.glob(f"{prefix}complete_test_*.json")).read_text())
+                with next(output.glob(f"{prefix}participants_test_*.csv")).open(encoding="utf-8-sig", newline="") as source:
+                    reader = csv.DictReader(source)
+                    rows = {row["participant_id"]: row for row in reader}
+                    for field in ("entry_verification_outcome", "entry_verified", "entry_verification_at"):
+                        self.assertEqual(reader.fieldnames.count(field), 1)
+                participants = {item["participant_id"]: item for item in complete["participants"]}
+                for participant_id, values in expected.items():
+                    for field, value in zip(("entry_verification_outcome", "entry_verified", "entry_verification_at"), values):
+                        self.assertEqual(participants[participant_id][field], value)
+                        if field == "entry_verified":
+                            self.assertIs(participants[participant_id][field], value)
+                        self.assertEqual(rows[participant_id][field], "" if value is None else str(value))
+
     def test_raw_export_rejects_uninitialized_run_and_public_static_path(self):
         with server.app.app_context():
             with tempfile.TemporaryDirectory() as output_directory:
@@ -581,6 +631,7 @@ class RawEventExportTests(unittest.TestCase):
                 data = dict(event["event_data"])
                 if event["event_type"] == "human_verification_completed":
                     data["prolific_id"] = prolific_id
+                    data.update(outcome="failed", verified=False)
                 events.append({**event, "event_id": f"{label}-{event['event_id']}",
                                "participant_id": participant_id, "event_data": data})
             events.append({
@@ -618,6 +669,12 @@ class RawEventExportTests(unittest.TestCase):
                 captured = participant["participant_id"] == "screenout-captured"
                 self.assertEqual(participant["prolific_id"], "synthetic-prolific-screenout" if captured else None)
                 self.assertEqual(row["prolific_id"], "synthetic-prolific-screenout" if captured else "")
+                self.assertEqual(participant["entry_verification_outcome"], "failed")
+                self.assertIs(participant["entry_verified"], False)
+                self.assertEqual(participant["entry_verification_at"], "2026-01-01T10:00:01+00:00")
+                self.assertEqual(row["entry_verification_outcome"], "failed")
+                self.assertEqual(row["entry_verified"], "False")
+                self.assertEqual(row["entry_verification_at"], participant["entry_verification_at"])
                 self.assertIs(participant["screened_out"], True)
                 self.assertEqual(row["screened_out"], "True")
                 self.assertEqual(participant["screened_out_at"], "2026-01-01T10:02:00+00:00")
@@ -882,7 +939,7 @@ class RawEventExportTests(unittest.TestCase):
                     self.assertEqual(row["interviewer_attention_check_selected_city_id"], "bristol")
                     self.assertEqual(participants["participant-interviewer"]["attention_check_duration_seconds"], 5.0)
                 metadata = json.loads((output / "metadata_final.json").read_text())[0]
-                self.assertEqual(metadata["protocol_version"], "dialogue_v8")
+                self.assertEqual(metadata["protocol_version"], "dialogue_v9")
                 self.assertEqual(metadata["schema_version"], 1)
 
     def test_dynamic_question_columns_keep_observed_turns_and_use_recorded_not_runtime_n(self):

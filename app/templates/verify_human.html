@@ -14,8 +14,9 @@
   <main class="travel-page">
     <section class="travel-card travel-intro" aria-labelledby="verification-title">
       <h1 id="verification-title">Entry verification</h1>
-      <p class="travel-lead">Please complete this check before entering the study.</p>
+      <p class="travel-lead">You can continue whether or not the check succeeds.</p>
       <p>This security check uses Cloudflare Turnstile before the study information and consent page. Cloudflare helps distinguish people from automated traffic.</p>
+      <p>This technical check does not decide your eligibility for the study.</p>
       <!-- Disclose the technical information, including IP address, processed by the verification provider. -->
       <p>Cloudflare may process technical and browser information, including your IP address, to verify this request.</p>
       <p>Read <a href="https://www.cloudflare.com/privacypolicy/">Cloudflare’s Privacy Policy</a> and <a href="https://www.cloudflare.com/cloudflare-customer-dpa/">Cloudflare’s Data Processing Addendum</a>. You may leave this page without joining the study.</p>
@@ -23,12 +24,12 @@
       <p role="alert">{{ error }}</p>
       {% endif %}
       {% if site_key %}
-      <form method="post" action="{{ url_for('verify_human') }}" aria-labelledby="verification-title"> <!-- Human verification form; sends POST request with Turnstile response which is a token proving the user completed the check successfully to the server for verification -->
+      <form method="post" action="{{ url_for('verify_human') }}" aria-labelledby="verification-title"> <!-- Submit the entry check with a Turnstile response if available; a token is not required to continue. -->
         <div class="cf-turnstile" data-sitekey="{{ site_key }}" data-action="study-entry" data-size="flexible" data-theme="light"></div>
-        <p class="travel-supporting">Once the check is complete, select Continue.</p>
+        <p class="travel-supporting">Select Continue to enter the study.</p>
         <button class="button travel-primary" type="submit">Continue</button>
       </form>
-      <noscript><p>JavaScript is required for entry verification. Please enable JavaScript and reload this page to continue. Without verification, the study cannot be opened.</p></noscript>
+      <noscript><p>You can continue without JavaScript. The entry check will be recorded as not completed.</p></noscript>
       {% else %}
       <a class="button travel-primary" href="{{ url_for('verify_human') }}">Try again</a>
       {% endif %}
